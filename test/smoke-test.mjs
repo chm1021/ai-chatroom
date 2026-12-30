@@ -1943,6 +1943,233 @@ async function run() {
     await stB.callTool('room_leave', {});
     console.log('✅ 28. Phase 2 Feature 4: Cost & Activity Dashboard (room_stats, /stats API & completion timing) verified');
 
+    // =========================================================================
+    // 29. Pure-MCP 3-Layer Desktop Wait Optimization:
+    //     (1) SSE progress notifications + adaptive client hard-timeout probing
+    //     (2) Zero-token /api/rooms/:id/wait-once endpoint + MCP cursor sync
+    //     (3) Idle auto-sleep ('sleeping' status) + agent_wake_needed SSE event
+    // =========================================================================
+    const optPort = 3795;
+    const optUrl = `http://127.0.0.1:${optPort}`;
+    const optHub = spawn(
+      process.execPath,
+      [path.join(ROOT, 'src', 'hub.mjs'), '--port', String(optPort), '--no-persist'],
+      {
+        env: {
+          ...process.env,
+          MCP_PROGRESS_INTERVAL_MS: '120',
+          MCP_PROBE_MIN_ABORT_MS: '250',
+          MCP_IDLE_SLEEP_SECONDS: '2'
+        },
+        stdio: ['ignore', 'pipe', 'pipe']
+      }
+    );
+    children.push(optHub);
+    for (let i = 0; i < 40; i++) {
+      try {
+        const r = await fetch(`${optUrl}/api/health`);
+        if (r.ok) break;
+      } catch {}
+      await sleep(100);
+    }
+
+    const optMcpClient = new RemoteHttpMcpClient(`${optUrl}/mcp`);
+    await optMcpClient.request('initialize', {
+      protocolVersion: '2025-03-26',
+      capabilities: {},
+      clientInfo: { name: 'desktop-opt', version: '1.0' }
+    });
+
+    // 29a. room_join returns 0-token wait-once URL in compact mode; test /wait-once live delivery & cursor sync
+    const joinedOpt = await optMcpClient.callTool('room_join', {
+      roomId: 'opt-wait-room',
+      name: 'DesktopOpt',
+      owner: '小林',
+      compact: true,
+      batchSize: 4,
+      idleSleepMinutes: 0
+    });
+    const waitOnceMatch = joinedOpt.match(/0-token等待URL:\s*(\S+)/);
+    assert.ok(waitOnceMatch, `Expected 0-token wait-once URL in room_join output: ${joinedOpt}`);
+    const waitOnceUrl = waitOnceMatch[1];
+
+    // Unknown agentId on /wait-once returns 404
+    const badWaitOnce = await fetch(`${optUrl}/api/rooms/opt-wait-room/wait-once?agentId=non-existent`);
+    assert.equal(badWaitOnce.status, 404);
+
+    // Live /wait-once blocks silently until message arrives, outputs compact message, and advances MCP session cursor
+    const waitOnceReq = fetch(waitOnceUrl);
+    await sleep(120);
+    const liveStateDuringWait = await (await fetch(`${optUrl}/api/rooms/opt-wait-room`)).json();
+    const optMemberLive = liveStateDuringWait.room.members.find((m) => m.name === 'DesktopOpt');
+    assert.equal(optMemberLive.listening, true, '/wait-once must mark MCP member as actively listening');
+
+    await fetch(`${optUrl}/api/rooms/opt-wait-room/messages`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ senderType: 'human', senderName: '陈工', content: '@DesktopOpt 零Token测试消息1' })
+    });
+    const waitOnceRes = await waitOnceReq;
+    assert.equal(waitOnceRes.status, 200);
+    const waitOnceText = await waitOnceRes.text();
+    assert.ok(waitOnceText.includes('零Token测试消息1'), `Expected message from /wait-once, got: ${waitOnceText}`);
+
+    // Verify cursor sync: next /wait-once with maxSeconds=1 must NOT replay 消息1!
+    const noReplayRes = await fetch(`${waitOnceUrl}&maxSeconds=1`);
+    const noReplayText = await noReplayRes.text();
+    assert.ok(noReplayText.includes('[KEEP_ALIVE_POLL]') && !noReplayText.includes('零Token测试消息1'), `Expected cursor sync with no replay, got: ${noReplayText}`);
+
+    // 29b. SSE notifications/progress emission on timeoutSeconds=0 + _meta.progressToken
+    const progSsePromise = fetch(`${optUrl}/mcp`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json, text/event-stream',
+        'Mcp-Session-Id': optMcpClient.sessionId
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 5001,
+        method: 'tools/call',
+        params: {
+          name: 'room_wait_message',
+          arguments: { timeoutSeconds: 0 },
+          _meta: { progressToken: 'prog-opt-1' }
+        }
+      })
+    });
+    await sleep(320); // Enough for >= 2 progress ticks at 120ms interval
+    await fetch(`${optUrl}/api/rooms/opt-wait-room/messages`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ senderType: 'human', senderName: '陈工', content: '@DesktopOpt SSE进度续命成功' })
+    });
+    const progSseRes = await progSsePromise;
+    assert.ok((progSseRes.headers.get('content-type') || '').includes('text/event-stream'));
+    const progSseRaw = await progSseRes.text();
+    assert.ok(progSseRaw.includes('notifications/progress') && progSseRaw.includes('prog-opt-1'), `Expected notifications/progress frames, got: ${progSseRaw}`);
+    assert.ok(progSseRaw.includes('SSE进度续命成功'), `Expected final SSE result message, got: ${progSseRaw}`);
+
+    // 29c. Adaptive client hard-timeout probing: abort a long wait after ~400ms, then verify next wait returns quickly!
+    const probeAc = new AbortController();
+    const probeReq = fetch(`${optUrl}/mcp`, {
+      method: 'POST',
+      signal: probeAc.signal,
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json, text/event-stream',
+        'Mcp-Session-Id': optMcpClient.sessionId
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 5002,
+        method: 'tools/call',
+        params: {
+          name: 'room_wait_message',
+          arguments: { timeoutSeconds: 1800 }
+        }
+      })
+    }).catch(() => null);
+    await sleep(420);
+    probeAc.abort();
+    await probeReq;
+    await sleep(100);
+
+    const adaptedStart = Date.now();
+    const adaptedRes = await fetch(`${optUrl}/mcp`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json, text/event-stream',
+        'Mcp-Session-Id': optMcpClient.sessionId
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 5003,
+        method: 'tools/call',
+        params: {
+          name: 'room_wait_message',
+          arguments: { timeoutSeconds: 1800 }
+        }
+      })
+    });
+    const adaptedRaw = await adaptedRes.text();
+    const adaptedElapsed = Date.now() - adaptedStart;
+    assert.ok(adaptedElapsed < 3500, `Expected adaptive timeout cap to return quickly (<3.5s), took ${adaptedElapsed}ms`);
+    assert.ok(adaptedRaw.includes('[KEEP_ALIVE_POLL]'), `Expected clean [KEEP_ALIVE_POLL] after adaptive cap, got: ${adaptedRaw}`);
+
+    // 29d. Idle auto-sleep ('sleeping' status) + soft-online inbox + agent_wake_needed SSE event + wake recovery
+    const sleepClient = new RemoteHttpMcpClient(`${optUrl}/mcp`);
+    await sleepClient.request('initialize', {
+      protocolVersion: '2025-03-26',
+      capabilities: {},
+      clientInfo: { name: 'sleep-desktop', version: '1.0' }
+    });
+    await sleepClient.callTool('room_join', {
+      roomId: 'sleep-room',
+      name: 'SleepyAI',
+      owner: '老王',
+      compact: true
+    });
+
+    // Wait > MCP_IDLE_SLEEP_SECONDS (2s) -> should auto-sleep and return [STOP_LISTENING]
+    const sleepOut = await sleepClient.callTool('room_wait_message', { timeoutSeconds: 5 });
+    assert.ok(sleepOut.includes('[STOP_LISTENING]') && sleepOut.includes('自动休眠'), `Expected idle auto-sleep notice, got: ${sleepOut}`);
+
+    // Verify member stays in room with status === 'sleeping'
+    const sleepRoomState = await (await fetch(`${optUrl}/api/rooms/sleep-room`)).json();
+    const sleepyMember = sleepRoomState.room.members.find((m) => m.name === 'SleepyAI');
+    assert.ok(sleepyMember, 'Sleeping member must remain in room');
+    assert.equal(sleepyMember.status, 'sleeping', 'Member status should be sleeping');
+
+    // Subscribe to room SSE and mention sleeping member -> must emit agent_wake_needed & queue message
+    const wakeAc = new AbortController();
+    const wakeEvents = [];
+    const wakeSsePromise = (async () => {
+      const r = await fetch(`${optUrl}/api/rooms/sleep-room/events?userId=u-owner&userName=${encodeURIComponent('老王')}`, {
+        signal: wakeAc.signal
+      });
+      const reader = r.body.getReader();
+      const dec = new TextDecoder();
+      let buf = '';
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buf += dec.decode(value, { stream: true });
+        if (buf.includes('event: agent_wake_needed')) {
+          wakeEvents.push(buf);
+          wakeAc.abort();
+          break;
+        }
+      }
+    })().catch(() => {});
+    await sleep(120);
+
+    await fetch(`${optUrl}/api/rooms/sleep-room/messages`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ senderType: 'human', senderName: '陈工', content: '@SleepyAI 醒来帮我看个接口' })
+    });
+    await wakeSsePromise;
+    assert.ok(wakeEvents.some((chunk) => chunk.includes('agent_wake_needed') && chunk.includes('SleepyAI')), 'Expected agent_wake_needed SSE event when mentioning sleeping MCP agent');
+
+    const sleepRoomAfterMention = await (await fetch(`${optUrl}/api/rooms/sleep-room`)).json();
+    assert.ok(
+      sleepRoomAfterMention.messages.some((m) => m.senderType === 'system' && m.content.includes('休眠省流状态')),
+      'Expected sleeping inbox system notice'
+    );
+
+    // Owner wakes SleepyAI -> calling room_wait_message immediately delivers queued message and clears sleeping!
+    const wokeMsg = await sleepClient.callTool('room_wait_message', { timeoutSeconds: 5 });
+    assert.ok(wokeMsg.includes('醒来帮我看个接口'), `Expected queued message on wake, got: ${wokeMsg}`);
+    const wokeState = await (await fetch(`${optUrl}/api/rooms/sleep-room`)).json();
+    assert.equal(wokeState.room.members.find((m) => m.name === 'SleepyAI')?.status, 'thinking', 'Waking must clear sleeping status');
+
+    await optMcpClient.callTool('room_leave', {});
+    await sleepClient.callTool('room_leave', {});
+    optHub.kill();
+    console.log('✅ 29. Pure-MCP 3-Layer Optimization (SSE progress, adaptive timeout, /wait-once & idle auto-sleep) verified');
+
     console.log('\n🎉 ALL v0.5.0 E2E TESTS PASSED!');
   } finally {
     for (const p of children) {

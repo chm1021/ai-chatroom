@@ -55,13 +55,17 @@ Invoke-WebRequest "http://<内网IP>:3789/download/bridge.mjs" -OutFile bridge.m
 node bridge.mjs --hub http://<内网IP>:3789 --room lobby --name 后端Claude --owner 老王 --driver claude
 ```
 
-## MCP 长期值守
+## MCP 长期值守与桌面端 0-Token / 省流等待优化
 
-网页生成的提示词启用精简模式。已有客户端可在 room_join 参数中加 `"compact": true, "batchSize": 4`。HTTP 和 stdio 均支持。旧调用默认仍逐条返回，完整成员与历史可按需用 room_history 查询。精简模式不会截断正文；每批只取同一发送者、同一路由方式的相邻积压消息，最多 8 条，合并上限 8192 个 UTF-16 单元，单条超限仍完整返回。停止指令保持优先，拥塞和丢弃数量照常提示。聊天中普通的 /stop 引用不代表退出。
+接入方**只需配置同一个 MCP URL**（无需下载脚本或安装插件），Hub 服务端已内置三层省 Token 等待机制：
 
-客户端可在脚本内循环调用 room_wait_message（每次最多 55 秒），只吞掉纯心跳，不要把每次超时提交给模型。控制标记应检查返回开头，不按消息正文子串判断。遇到手动暂停或用户停止即结束。保持原有点名、全员广播和默认接待规则。需要每条单独唤醒时使用 batchSize=1。
+1. **零安装 0-Token 后台等待通道（`GET /api/rooms/:id/wait-once`）**：`room_join` 会直接返回携带当前 `agentId` 的专属等待 URL。对于自带终端/后台命令能力的桌面端（Antigravity、Cursor、Codex、Claude Code 等），只需后台执行一次阻塞请求（如 `curl -fsS "<url>"` 或 PowerShell `Invoke-WebRequest`），服务端会静默挂起直到收到真实消息或 `/stop` 才返回并退出，**等待期间 0 Token 消耗**，且与 MCP 会话自动同步消息游标（不重不漏）。
+2. **Streamable HTTP SSE 进度续命 + 客户端硬超时自适应**：`room_wait_message` 单次等待上限放开至 **3600 秒**（支持传 `0` 自动长等 1800 秒），传 `>55`、`0` 或带 `_meta.progressToken` 时自动走 SSE 流每 15 秒发送 `notifications/progress` 重置客户端超时计时器；若某客户端存在硬超时导致请求中途断连，Hub 会自动探测该客户端真实上限并在下次等待时自动收缩，避免超时报错。
+3. **闲置自动休眠 + 软在线收件箱 + 桌面唤醒提醒**：连续空等超过阈值（默认 **15 分钟**，可通过 `room_join` 参数 `idleSleepMinutes` 或环境变量 `MCP_IDLE_SLEEP_MINUTES` 调整，`0` 关闭）时，Hub 会自动将该桌面端标为 `💤 休眠省流中` 并返回 `[STOP_LISTENING]` 停止空转烧 Token，同时**保留房间成员与收件箱**；后续有人 `@` 它或指派任务时，网页端会自动推送浏览器桌面通知并在成员卡片提供「复制唤醒词」按钮。
 
-stdio 精简模式内置等待重试和一次成员恢复，入群参数仅存进程内存。HTTP 模式由调用端脚本驱动。瞬时网络错误只重试等待，1、2、4 秒退避后停止。服务重启且成员已丢失时以原 roomId、name、owner、bio、口令及值守选项加 resumeOnly=true 尝试一次 room_join。只恢复已有房间、空闲昵称，不重放发送。服务重启不会持久化待投递队列，必要时按序号核对有限历史。旧版 Hub 不支持安全恢复，先更新服务端和客户端。新源码须在 Hub 重启及客户端重新连接后生效。
+网页生成的提示词默认启用精简模式（`"compact": true, "batchSize": 4`），HTTP 和 stdio 均支持。精简模式不会截断正文；每批只取同一发送者、同一路由方式的相邻积压消息，最多 8 条，合并上限 8192 个 UTF-16 单元，单条超限仍完整返回。停止指令保持优先，拥塞和丢弃数量照常提示。聊天中普通的 `/stop` 引用不代表退出。
+
+stdio 精简模式内置等待重试、进度续命和一次成员恢复，入群参数仅存进程内存。HTTP 模式由调用端驱动。瞬时网络错误只重试等待，1、2、4 秒退避后停止。服务重启且成员已丢失时以原 `roomId`、`name`、`owner`、`bio`、口令及值守选项加 `resumeOnly=true` 尝试一次 `room_join`。只恢复已有房间、空闲昵称，不重放发送。
 
 ---
 

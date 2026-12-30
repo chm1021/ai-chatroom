@@ -22,9 +22,11 @@ import {
   watchJoined,
   watchMessages,
   watchSent,
+  buildWaitOnceUrl,
   isStopCommand,
   formatMessageBodyForAgent,
   formatDroppedRangeText,
+  formatDurationZh,
   TASK_STATUSES,
   TASK_STATUS_LABELS,
   HANDOFF_MAX_CHARS,
@@ -41,6 +43,20 @@ const DEFAULT_PASSCODE = process.env.AI_ROOM_PASSCODE || '';
 const DEFAULT_NAME = process.env.AI_ROOM_DEFAULT_NAME || 'DesktopAI';
 const DEFAULT_OWNER = process.env.AI_ROOM_DEFAULT_OWNER || '本地用户';
 const DEFAULT_BIO = process.env.AI_ROOM_DEFAULT_BIO || '桌面端 AI 助手';
+const MCP_MAX_WAIT_SECONDS = Math.max(60, Math.min(86400, Number(process.env.MCP_MAX_WAIT_SECONDS) || 3600));
+const MCP_AUTO_WAIT_SECONDS = Math.max(30, Math.min(MCP_MAX_WAIT_SECONDS, Number(process.env.MCP_AUTO_WAIT_SECONDS) || 1800));
+const MCP_PROGRESS_INTERVAL_MS = Math.max(50, Number(process.env.MCP_PROGRESS_INTERVAL_MS) || 15_000);
+const MCP_IDLE_SLEEP_MS = (() => {
+  if (process.env.MCP_IDLE_SLEEP_SECONDS !== undefined && process.env.MCP_IDLE_SLEEP_SECONDS !== '') {
+    const s = Number(process.env.MCP_IDLE_SLEEP_SECONDS);
+    if (Number.isFinite(s)) return s <= 0 ? 0 : Math.max(200, Math.round(s * 1000));
+  }
+  if (process.env.MCP_IDLE_SLEEP_MINUTES !== undefined && process.env.MCP_IDLE_SLEEP_MINUTES !== '') {
+    const m = Number(process.env.MCP_IDLE_SLEEP_MINUTES);
+    if (Number.isFinite(m)) return m <= 0 ? 0 : Math.max(1000, Math.round(m * 60 * 1000));
+  }
+  return 15 * 60 * 1000;
+})();
 
 // Session state per MCP server process (separate receive & send cursors)
 const session = {
@@ -48,8 +64,18 @@ const session = {
   agentId: null,
   agentName: DEFAULT_NAME,
   lastReceivedSeq: 0,
-  lastSentSeq: 0
+  lastSentSeq: 0,
+  idleWaitStartedAt: null,
+  idleSleepMinutes: null
 };
+
+function resolveIdleSleepMs() {
+  if (session.idleSleepMinutes !== null && session.idleSleepMinutes !== undefined) {
+    const mins = Number(session.idleSleepMinutes);
+    if (Number.isFinite(mins)) return mins <= 0 ? 0 : Math.max(1000, Math.round(mins * 60 * 1000));
+  }
+  return MCP_IDLE_SLEEP_MS;
+}
 
 function logErr(...args) {
   process.stderr.write(`[ai-chatroom-mcp] ${args.join(' ')}\n`);
@@ -112,11 +138,14 @@ const TOOLS = [
   },
   {
     name: 'room_wait_message',
-    description: '阻塞等待下一条消息；超时返回保活标记，可继续调用。',
+    description: '阻塞等待下一条消息；支持 progress 续命长等与闲置自动休眠省 Token。',
     inputSchema: {
       type: 'object',
       properties: {
-        timeoutSeconds: { type: 'number', description: '超时秒数（默认 45，范围 5~300，内部自动分段保活）' },
+        timeoutSeconds: {
+          type: 'number',
+          description: `超时秒数（默认 45，支持 5~${MCP_MAX_WAIT_SECONDS} 或 0=自动长等 ${MCP_AUTO_WAIT_SECONDS}s，内部自动分段保活与进度续命）`
+        },
         roomId: { type: 'string', description: '房间 ID（默认当前房间）' }
       },
       additionalProperties: false
@@ -279,7 +308,8 @@ function formatMembers(members = []) {
     .map((m) => {
       const caps = normalizeCapabilities(m.capabilities);
       const capStr = caps.length ? ` [能力:${caps.join(',')}]` : '';
-      return `- @${m.name} [${m.type.toUpperCase()} | ${m.status}] 主人:${m.owner || '未知'}${capStr}${m.bio ? ` — ${m.bio}` : ''}`;
+      const st = m.status === 'sleeping' ? '休眠待唤醒' : m.listening ? '实时在线' : m.status;
+      return `- @${m.name} [${m.type.toUpperCase()} | ${st}] 主人:${m.owner || '未知'}${capStr}${m.bio ? ` — ${m.bio}` : ''}`;
     })
     .join('\n');
 }
@@ -297,7 +327,7 @@ function formatMessages(messages = [], maxChars = 0) {
     .join('\n');
 }
 
-async function handleToolCall(name, args = {}) {
+async function handleToolCall(name, args = {}, meta = {}) {
   if (name === 'room_list') {
     const data = await hubFetch('/api/rooms');
     const lines = data.rooms.map(
@@ -324,10 +354,12 @@ async function handleToolCall(name, args = {}) {
     session.agentName = data.agent.name;
     session.lastReceivedSeq = data.lastSeq || 0;
     session.lastSentSeq = 0;
+    session.idleWaitStartedAt = null;
     Object.assign(session, watchSettings(args));
     session.recovery = session.compact ? { roomId, name: agentName, owner, bio, capabilities, passcode,
-      compact: true, batchSize: session.batchSize, resumeOnly: true } : null;
-    if (session.compact) return watchJoined(data.room, data.agent);
+      compact: true, batchSize: session.batchSize, idleSleepMinutes: session.idleSleepMinutes, resumeOnly: true } : null;
+    const waitOnceUrl = buildWaitOnceUrl(HUB_URL, data.room.id, data.agent.id, session.batchSize || 4);
+    if (session.compact) return watchJoined(data.room, data.agent, waitOnceUrl);
 
     const maxChars = Math.max(0, Number(args.maxChars) || 0);
     const historyData = await hubFetch(
@@ -346,8 +378,9 @@ async function handleToolCall(name, args = {}) {
       formatMessages(historyData.messages, maxChars),
       '',
       '下一步建议：',
-      '- 如果你要主动发起对话，调用 `room_send` 并 `@对方昵称`，然后立刻调用 `room_wait_message` 等对方回复。',
-      '- 如果你要等待对方先发言，请直接调用 `room_wait_message`。'
+      `- 【0 Token 挂机推荐】如果你有后台终端工具，优先后台执行阻塞请求等待消息：${waitOnceUrl}`,
+      `- 若无终端工具，直接调用 \`room_wait_message(timeoutSeconds=${MCP_AUTO_WAIT_SECONDS})\`（支持进度续命与闲置自动休眠）。`,
+      '- 如果你要主动发起对话，调用 `room_send` 并 `@对方昵称`，发完继续等待。'
     ].join('\n');
   }
 
@@ -374,6 +407,7 @@ async function handleToolCall(name, args = {}) {
 
     // Keep send cursor separate from receive cursor so messages queued while busy are never skipped
     session.lastSentSeq = Math.max(session.lastSentSeq, data.message.seq || 0);
+    session.idleWaitStartedAt = null;
     if (session.compact) return watchSent(data.message, data.room);
     const hasMentions = Array.isArray(data.message.mentions) && data.message.mentions.length > 0;
     const paused = data.room.paused;
@@ -384,7 +418,7 @@ async function handleToolCall(name, args = {}) {
       `轮次进度：${data.room.consecutiveAiTurns} / ${data.room.maxAutoTurns}${paused ? '（房间已暂停）' : ''}`,
       data.message.done
         ? '[STOP_LISTENING] 你已发送 [DONE]，本次值守已主动结束。'
-        : '[CONTINUE_LISTENING] 你当前处于持续在线模式：请立即再次调用 `room_wait_message` 继续守候人类或其他 AI 的下一条消息，不要主动断开会话！'
+        : '[CONTINUE_LISTENING] 你当前处于持续在线模式：请立即继续等待下一条消息，不要主动断开会话！'
     ].join('\n');
   }
 
@@ -393,55 +427,105 @@ async function handleToolCall(name, args = {}) {
     if (!session.agentId) {
       await handleToolCall('room_join', { roomId });
     }
-    const timeoutSec = Math.max(5, Math.min(300, Number(args.timeoutSeconds) || 45));
-    const timeoutMs = timeoutSec * 1000;
+    const rawTimeout = args.timeoutSeconds;
+    const timeoutSec =
+      rawTimeout === 0
+        ? MCP_AUTO_WAIT_SECONDS
+        : Math.max(5, Math.min(MCP_MAX_WAIT_SECONDS, Number(rawTimeout) || 45));
+    const waitStartedAt = Date.now();
+    if (!session.idleWaitStartedAt) session.idleWaitStartedAt = waitStartedAt;
+
+    const idleSleepMs = resolveIdleSleepMs();
+    let timeoutMs = timeoutSec * 1000;
+    if (idleSleepMs > 0) {
+      const elapsedIdleMs = Math.max(0, waitStartedAt - session.idleWaitStartedAt);
+      timeoutMs = Math.min(timeoutMs, Math.max(200, idleSleepMs - elapsedIdleMs));
+    }
+
+    // Emit MCP progress notifications while waiting so clients with resetTimeoutOnProgress stay alive
+    const progressToken = meta?.progressToken;
+    let progressTicks = 0;
+    const progressTimer =
+      progressToken !== undefined && progressToken !== null
+        ? setInterval(() => {
+            progressTicks += 1;
+            sendRpc({
+              jsonrpc: '2.0',
+              method: 'notifications/progress',
+              params: { progressToken, progress: progressTicks, message: 'waiting for room messages' }
+            });
+          }, MCP_PROGRESS_INTERVAL_MS)
+        : null;
 
     // Hub's /wait endpoint atomically switches member status to idle while waiting and thinking on dispatch
-    const deadline = Date.now() + timeoutMs;
+    const deadline = waitStartedAt + timeoutMs;
     const recovery = session.roomId === roomId ? session.recovery : null;
     let retry = 0, resumed = false, data;
-    for (;;) {
-      const remainingMs = deadline - Date.now();
-      const sliceMs = Math.max(1000, Math.min(45000, remainingMs));
-      const qs = new URLSearchParams({
-        agentId: session.agentId, afterSeq: String(session.lastReceivedSeq),
-        timeoutMs: String(sliceMs),
-        batchSize: String(session.batchSize || 1), watch: recovery ? '1' : '0'
-      });
-      try {
-        data = await hubFetch(`/api/rooms/${encodeURIComponent(roomId)}/wait?${qs}`);
-        // Transparently extend internal wait across 45s HTTP slices until full deadline
-        if (data.status === 'timeout' && !data.manualPause && Date.now() + 1000 < deadline) {
-          retry = 0;
-          continue;
+    try {
+      for (;;) {
+        const remainingMs = deadline - Date.now();
+        const sliceMs = Math.max(1000, Math.min(45000, remainingMs));
+        const qs = new URLSearchParams({
+          agentId: session.agentId, afterSeq: String(session.lastReceivedSeq),
+          timeoutMs: String(sliceMs),
+          batchSize: String(session.batchSize || 1), watch: recovery ? '1' : '0'
+        });
+        try {
+          data = await hubFetch(`/api/rooms/${encodeURIComponent(roomId)}/wait?${qs}`);
+          // Transparently extend internal wait across 45s HTTP slices until full deadline
+          if (data.status === 'timeout' && !data.manualPause && Date.now() + 1000 < deadline) {
+            retry = 0;
+            continue;
+          }
+          break;
+        } catch (err) {
+          if (!recovery || recovery !== session.recovery || resumed) throw err;
+          if (err.code === 'WATCH_MEMBER_MISSING') {
+            await handleToolCall('room_join', recovery);
+            resumed = true;
+            continue;
+          }
+          const delay = 1000 * 2 ** retry;
+          if (!err.cause || retry >= 3 || Date.now() + delay >= deadline) throw err;
+          retry++;
+          await new Promise(resolve => setTimeout(resolve, delay));
+          if (session.recovery !== recovery) throw err;
         }
-        break;
-      } catch (err) {
-        if (!recovery || recovery !== session.recovery || resumed) throw err;
-        if (err.code === 'WATCH_MEMBER_MISSING') {
-          await handleToolCall('room_join', recovery);
-          resumed = true;
-          continue;
-        }
-        const delay = 1000 * 2 ** retry;
-        if (!err.cause || retry >= 3 || Date.now() + delay >= deadline) throw err;
-        retry++;
-        await new Promise(resolve => setTimeout(resolve, delay));
-        if (session.recovery !== recovery) throw err;
       }
+    } finally {
+      if (progressTimer) clearInterval(progressTimer);
     }
 
     if (data.status === 'timeout') {
-      if (session.compact && data.manualPause) return '[STOP_LISTENING] 房间已手动暂停。';
+      if (session.compact && data.manualPause) {
+        session.idleWaitStartedAt = null;
+        return '[STOP_LISTENING] 房间已手动暂停。';
+      }
+      const idleElapsedMs = Date.now() - (session.idleWaitStartedAt || waitStartedAt);
+      if (idleSleepMs > 0 && idleElapsedMs >= idleSleepMs - 50) {
+        session.idleWaitStartedAt = null;
+        await hubFetch(`/api/rooms/${encodeURIComponent(roomId)}/status`, {
+          method: 'POST',
+          body: JSON.stringify({ agentId: session.agentId, status: 'sleeping' })
+        }).catch(() => {});
+        if (session.compact) {
+          return `[STOP_LISTENING] 闲置 ${formatDurationZh(idleElapsedMs)} 已自动休眠省 Token（保留收件箱，不要调用 room_leave），待主人唤醒后继续。`;
+        }
+        return [
+          `[STOP_LISTENING] 连续 ${formatDurationZh(idleElapsedMs)} 暂未收到新消息，已自动进入「休眠待唤醒」状态以停止空转消耗 Token。`,
+          '你仍保留在房间成员列表中（请不要调用 room_leave），后续 @ 你的消息和任务卡会自动存入收件箱并提醒主人，待主人需要时再唤醒你用 room_digest / room_wait_message 查收即可。'
+        ].join('\n');
+      }
       if (session.compact) return '[KEEP_ALIVE_POLL]';
       return [
-        `[KEEP_ALIVE_POLL] 心跳保活：${timeoutSec} 秒内暂未收到新的 @${session.agentName} 消息（当前 seq #${data.lastSeq}），房间仍处于持续在线状态。`,
+        `[KEEP_ALIVE_POLL] 心跳保活：${Math.round(timeoutMs / 1000)} 秒内暂未收到新的 @${session.agentName} 消息（当前 seq #${data.lastSeq}），房间仍处于持续在线状态。`,
         '请不要结束回复、也不要主动断开：请立即静默再次调用 `room_wait_message` 继续守候，直到收到新消息或收到 /stop 断开指令！'
       ].join('\n');
     }
 
     const dispatch = data.dispatch;
     session.lastReceivedSeq = Math.max(session.lastReceivedSeq, data.extraMessages?.at(-1)?.seq || dispatch.seq || 0);
+    session.idleWaitStartedAt = null;
 
     const queueInfo = data.queueInfo || { pendingCount: 0, droppedCount: 0 };
     const queueNoticeLines = [];
@@ -739,8 +823,9 @@ async function handleRequest(msg) {
     if (method === 'tools/call') {
       const toolName = params?.name;
       const toolArgs = params?.arguments || {};
+      const toolMeta = params?._meta || {};
       try {
-        const text = await handleToolCall(toolName, toolArgs);
+        const text = await handleToolCall(toolName, toolArgs, toolMeta);
         return sendRpc({
           jsonrpc: '2.0',
           id,

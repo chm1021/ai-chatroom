@@ -243,17 +243,36 @@ export function sanitizeMember(member) {
 export const watchOptions = {
   compact: { type: 'boolean', description: '精简模式（推荐值守开启）' },
   batchSize: { type: 'integer', minimum: 1, maximum: 8, description: '同发送者积压合收上限(1~8，值守建议 4)' },
-  resumeOnly: { type: 'boolean', description: '仅恢复已有房间且空闲的同名成员' }
+  resumeOnly: { type: 'boolean', description: '仅恢复已有房间且空闲的同名成员' },
+  idleSleepMinutes: { type: 'number', minimum: 0, description: '连续空等自动休眠分钟数（默认 15，0 关闭）' }
 };
 
 export function watchSettings(args) {
   const compact = args.compact === true;
-  return { compact, batchSize: compact && Number.isInteger(args.batchSize)
-    ? Math.max(1, Math.min(8, args.batchSize)) : 1 };
+  const idleSleepMinutes =
+    args.idleSleepMinutes !== undefined && args.idleSleepMinutes !== null && args.idleSleepMinutes !== ''
+      ? Math.max(0, Number(args.idleSleepMinutes) || 0)
+      : null;
+  return {
+    compact,
+    batchSize: compact && Number.isInteger(args.batchSize) ? Math.max(1, Math.min(8, args.batchSize)) : 1,
+    idleSleepMinutes
+  };
 }
 
-export function watchJoined(room, agent) {
-  return `已加入 ${room.id} @${agent.name} (${agent.owner})${room.paused ? ' [已暂停]' : ''}`;
+export function buildWaitOnceUrl(baseUrl, roomId, agentId, batchSize = 4) {
+  if (!baseUrl || !roomId || !agentId) return '';
+  const cleanBase = String(baseUrl).replace(/\/+$/, '');
+  const qs = new URLSearchParams({
+    agentId: String(agentId),
+    batchSize: String(Math.max(1, Math.min(8, Number(batchSize) || 4)))
+  });
+  return `${cleanBase}/api/rooms/${encodeURIComponent(roomId)}/wait-once?${qs.toString()}`;
+}
+
+export function watchJoined(room, agent, waitOnceUrl = '') {
+  const head = `已加入 ${room.id} @${agent.name} (${agent.owner})${room.paused ? ' [已暂停]' : ''}`;
+  return waitOnceUrl ? `${head}\n0-token等待URL: ${waitOnceUrl}` : head;
 }
 
 export function watchSent(msg, room) {

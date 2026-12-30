@@ -17,7 +17,7 @@ import crypto from 'node:crypto';
 import zlib from 'node:zlib';
 import { fileURLToPath } from 'node:url';
 import {
-  watchOptions, watchSettings, watchJoined, watchMessages, watchSent,
+  watchOptions, watchSettings, watchJoined, watchMessages, watchSent, buildWaitOnceUrl,
   ALL_MENTION_REGEX,
   extractMentions,
   hasDoneSignal,
@@ -62,6 +62,73 @@ const TIMEOUT_CHECK_INTERVAL_MS = (() => {
   if (Number.isFinite(custom) && custom >= 50) return Math.round(custom);
   return Math.min(30_000, Math.max(150, Math.floor(TASK_TIMEOUT_MS / 2)));
 })();
+
+// Pure-MCP Desktop Wait Optimization settings (all server-side, zero extra client config)
+const MCP_MAX_WAIT_SECONDS = (() => {
+  const v = Number(process.env.MCP_MAX_WAIT_SECONDS);
+  if (Number.isFinite(v) && v >= 60) return Math.min(86400, Math.round(v));
+  return 3600;
+})();
+
+const MCP_AUTO_WAIT_SECONDS = (() => {
+  const v = Number(process.env.MCP_AUTO_WAIT_SECONDS);
+  if (Number.isFinite(v) && v >= 30) return Math.min(MCP_MAX_WAIT_SECONDS, Math.round(v));
+  return Math.min(1800, MCP_MAX_WAIT_SECONDS);
+})();
+
+const MCP_PROGRESS_INTERVAL_MS = (() => {
+  const v = Number(process.env.MCP_PROGRESS_INTERVAL_MS);
+  if (Number.isFinite(v) && v >= 50) return Math.round(v);
+  return 15_000;
+})();
+
+const MCP_IDLE_SLEEP_MS = (() => {
+  if (process.env.MCP_IDLE_SLEEP_SECONDS !== undefined && process.env.MCP_IDLE_SLEEP_SECONDS !== '') {
+    const secs = Number(process.env.MCP_IDLE_SLEEP_SECONDS);
+    if (Number.isFinite(secs)) return secs <= 0 ? 0 : Math.max(200, Math.round(secs * 1000));
+  }
+  if (process.env.MCP_IDLE_SLEEP_MINUTES !== undefined && process.env.MCP_IDLE_SLEEP_MINUTES !== '') {
+    const mins = Number(process.env.MCP_IDLE_SLEEP_MINUTES);
+    if (Number.isFinite(mins)) return mins <= 0 ? 0 : Math.max(1000, Math.round(mins * 60 * 1000));
+  }
+  return 15 * 60 * 1000;
+})();
+
+const MCP_PROBE_MIN_ABORT_MS = (() => {
+  const v = Number(process.env.MCP_PROBE_MIN_ABORT_MS);
+  if (Number.isFinite(v) && v >= 100) return Math.round(v);
+  return 15_000;
+})();
+
+function resolveIdleSleepMs(session) {
+  if (session && session.idleSleepMinutes !== null && session.idleSleepMinutes !== undefined) {
+    const mins = Number(session.idleSleepMinutes);
+    if (Number.isFinite(mins)) return mins <= 0 ? 0 : Math.max(1000, Math.round(mins * 60 * 1000));
+  }
+  return MCP_IDLE_SLEEP_MS;
+}
+
+function getRequestBaseUrl(req) {
+  const host = req?.headers?.host;
+  if (host) {
+    const rawProto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim();
+    const proto = rawProto === 'https' ? 'https' : 'http';
+    return `${proto}://${host}`;
+  }
+  return `http://${LAN_IP}:${PORT}`;
+}
+
+function findMcpSessionByAgent(roomId, agentId) {
+  if (!roomId || !agentId) return null;
+  for (const s of mcpSessions.values()) {
+    if (s.roomId === roomId && s.agentId === agentId) return s;
+  }
+  return null;
+}
+
+function buildWakePrompt(roomId, agentName) {
+  return `请用 ai-chatroom 检查 "${roomId}" 房间（你是 @${agentName}）的待处理消息：调用 room_digest 或 room_wait_message 查收并回复，完成后继续值守。`;
+}
 
 const ALLOWED_UPLOAD_TYPES = {
   png: { mime: 'image/png', isImage: true },
@@ -947,6 +1014,21 @@ function enqueueDispatch(room, member, triggerMessage, options = {}) {
   }
 
   broadcastRoomEvent(room, 'member_status', enrichMember(room, member));
+  if (member.type === 'mcp') {
+    broadcastRoomEvent(room, 'agent_wake_needed', {
+      roomId: room.id,
+      roomTitle: room.title,
+      agentId: member.id,
+      agentName: member.name,
+      owner: member.owner || '',
+      status: member.status,
+      senderName: triggerMessage.senderName,
+      preview: String(triggerMessage.content || '').slice(0, 140),
+      pendingCount: queue.length,
+      wakePrompt: buildWakePrompt(room.id, member.name),
+      createdAt: new Date().toISOString()
+    });
+  }
   return {
     delivery: 'queued',
     pendingCount: queue.length,
@@ -1170,11 +1252,24 @@ function routeAfterMessage(room, msg, mentionAll) {
     if (dispatchMode === 'explicit') {
       const queuedMcp = deliveries.filter((d) => d.target.type === 'mcp' && d.delivery === 'queued');
       if (queuedMcp.length > 0) {
-        const names = queuedMcp.map((d) => `@${d.target.name}`).join('、');
-        postSystemMessage(
-          room,
-          `📬 已将消息投递至 ${names} 的收件箱（对方桌面端当前未处于等待监听中，待其调用 room_wait_message 时会立即收到并回复）。`
-        );
+        const sleepingMcp = queuedMcp.filter((d) => d.target.status === 'sleeping');
+        const otherMcp = queuedMcp.filter((d) => d.target.status !== 'sleeping');
+        if (sleepingMcp.length > 0) {
+          const desc = sleepingMcp
+            .map((d) => (d.target.owner ? `@${d.target.name}(主人:${d.target.owner})` : `@${d.target.name}`))
+            .join('、');
+          postSystemMessage(
+            room,
+            `💤 ${desc} 当前处于休眠省流状态，消息已存入收件箱，请主人在桌面端唤醒查收（可点成员卡片「复制唤醒词」）。`
+          );
+        }
+        if (otherMcp.length > 0) {
+          const names = otherMcp.map((d) => `@${d.target.name}`).join('、');
+          postSystemMessage(
+            room,
+            `📬 已将消息投递至 ${names} 的收件箱（对方桌面端当前未处于等待监听中，待其调用 room_wait_message 时会立即收到并回复）。`
+          );
+        }
       }
     } else if (deliveries.length === 1) {
       const d = deliveries[0];
@@ -2210,11 +2305,14 @@ function getMcpTools(defaults) {
     },
     {
       name: 'room_wait_message',
-      description: '阻塞等待下一条消息；超时返回保活标记，可继续调用。',
+      description: '阻塞等待下一条消息；支持 SSE 进度续命长等、客户端硬超时自适应与闲置自动休眠省 Token。',
       inputSchema: {
         type: 'object',
         properties: {
-          timeoutSeconds: { type: 'number', description: '超时秒数（默认 45，范围 5~300；>55 自动 SSE 保活）' },
+          timeoutSeconds: {
+            type: 'number',
+            description: `超时秒数（默认 45，支持 5~${MCP_MAX_WAIT_SECONDS} 或 0=自动长等 ${MCP_AUTO_WAIT_SECONDS}s；>55/0/带 progressToken 自动走 SSE 进度续命）`
+          },
           roomId: { type: 'string', description: '房间 ID（默认当前房间）' }
         },
         additionalProperties: false
@@ -2374,6 +2472,7 @@ function getMcpTools(defaults) {
 
 function formatMemberState(m) {
   if (m.status === 'offline') return 'offline';
+  if (m.status === 'sleeping') return '休眠待唤醒';
   if (m.status === 'thinking' || m.status === 'waiting_approval') return m.status;
   return m.listening ? '实时在线' : m.status;
 }
@@ -2508,9 +2607,17 @@ async function executeMcpTool(session, toolName, args = {}, abortSignal) {
     const queued = room.pendingDispatches.get(member.id) || [];
     session.lastReceivedSeq = queued.length > 0 ? Math.min(...queued.map((d) => d.seq)) - 1 : room.seq;
     session.lastSentSeq = 0;
+    session.consecutiveTimeouts = 0;
+    session.idleWaitStartedAt = null;
     Object.assign(session, watchSettings(args));
     scheduleSaveState();
-    if (session.compact) return watchJoined(room, member);
+    const waitOnceUrl = buildWaitOnceUrl(
+      session.baseUrl || `http://${LAN_IP}:${PORT}`,
+      room.id,
+      member.id,
+      session.batchSize || 4
+    );
+    if (session.compact) return watchJoined(room, member, waitOnceUrl);
 
     const maxChars = Math.max(0, Number(args.maxChars) || 0);
     const enriched = enrichRoom(room);
@@ -2526,8 +2633,9 @@ async function executeMcpTool(session, toolName, args = {}, abortSignal) {
       formatMessagesText(room.messages.slice(-10), maxChars),
       '',
       '下一步建议：',
-      '- 要等待人类或其他 AI `@你`，请立刻调用 `room_wait_message`（进入实时在线状态）。',
-      '- 要主动向其他 AI 发消息，请调用 `room_send` 并 `@对方昵称`，发完再调用 `room_wait_message`。'
+      `- 【0 Token 挂机推荐】如果你有后台终端工具，优先后台执行一次阻塞请求等待新消息（期间 0 Token，收到真消息或 /stop 立即输出并退出）：${waitOnceUrl}`,
+      `- 若无终端工具，直接调用 \`room_wait_message(timeoutSeconds=${MCP_AUTO_WAIT_SECONDS})\`（支持 SSE 进度续命、客户端硬超时自适应与闲置自动休眠）。`,
+      '- 要主动向其他 AI 发消息，请调用 `room_send` 并 `@对方昵称`，发完再继续等待。'
     ].join('\n');
   }
 
@@ -2544,6 +2652,8 @@ async function executeMcpTool(session, toolName, args = {}, abortSignal) {
     });
     // Separate send cursor from receive cursor so messages queued while busy are never skipped
     session.lastSentSeq = Math.max(session.lastSentSeq || 0, msg.seq);
+    session.consecutiveTimeouts = 0;
+    session.idleWaitStartedAt = null;
     session.updatedAt = new Date().toISOString();
 
     if (session.compact) return watchSent(msg, room);
@@ -2554,7 +2664,7 @@ async function executeMcpTool(session, toolName, args = {}, abortSignal) {
       `轮次进度：${room.maxAutoTurns === 0 ? `第 ${room.consecutiveAiTurns} 轮（♾️ 持续模式）` : `${room.consecutiveAiTurns} / ${room.maxAutoTurns}`}${room.paused ? '（房间已暂停）' : ''}`,
       msg.done
         ? '[STOP_LISTENING] 你已发送 [DONE]，本次值守已主动结束。'
-        : '[CONTINUE_LISTENING] 你当前处于持续在线模式：请立即再次调用 `room_wait_message` 继续守候人类或其他 AI 的下一条消息，不要主动断开会话！'
+        : '[CONTINUE_LISTENING] 你当前处于持续在线模式：请立即继续等待下一条消息（有后台终端优先请求 0-token 等待 URL，否则调用 `room_wait_message`），不要主动断开会话！'
     ].join('\n');
   }
 
@@ -2562,23 +2672,75 @@ async function executeMcpTool(session, toolName, args = {}, abortSignal) {
     const { room, member } = ensureMcpSessionMember(session, args.roomId, { autoRestore: true });
     setMemberStatus(room, member, 'idle');
 
-    const timeoutSec = Math.max(5, Math.min(300, Number(args.timeoutSeconds) || 45));
-    const result = await waitForDispatch(room, session.agentId, session.lastReceivedSeq || 0, timeoutSec * 1000, abortSignal, session.batchSize);
-    if (!result) return '连接已关闭。';
+    const rawTimeout = args.timeoutSeconds;
+    const requestedSec =
+      rawTimeout === 0
+        ? MCP_AUTO_WAIT_SECONDS
+        : Math.max(5, Math.min(MCP_MAX_WAIT_SECONDS, Number(rawTimeout) || 45));
+    const adaptiveCapSec = session.adaptiveMaxWaitSec ? Math.max(1, Number(session.adaptiveMaxWaitSec)) : null;
+    const effectiveSec = adaptiveCapSec ? Math.min(requestedSec, adaptiveCapSec) : requestedSec;
+
+    const waitStartedAt = Date.now();
+    if (!session.idleWaitStartedAt) {
+      session.idleWaitStartedAt = waitStartedAt;
+    }
+    const idleSleepMs = resolveIdleSleepMs(session);
+    let waitMs = effectiveSec * 1000;
+    if (idleSleepMs > 0) {
+      const elapsedIdleMs = Math.max(0, waitStartedAt - session.idleWaitStartedAt);
+      const remainingIdleMs = Math.max(200, idleSleepMs - elapsedIdleMs);
+      waitMs = Math.min(waitMs, remainingIdleMs);
+    }
+
+    const result = await waitForDispatch(room, session.agentId, session.lastReceivedSeq || 0, waitMs, abortSignal, session.batchSize);
+    if (!result) {
+      // Auto-probe client hard timeout when an active long wait is aborted mid-flight
+      const abortedMs = Date.now() - waitStartedAt;
+      if (abortSignal?.aborted && abortedMs >= MCP_PROBE_MIN_ABORT_MS && abortedMs < waitMs - 200) {
+        const abortedSec = abortedMs / 1000;
+        const safeSec =
+          abortedSec >= 25
+            ? Math.max(10, Math.floor(abortedSec - 10))
+            : Math.max(1, Math.round(abortedSec * 0.8 * 10) / 10);
+        session.adaptiveMaxWaitSec = session.adaptiveMaxWaitSec
+          ? Math.min(session.adaptiveMaxWaitSec, safeSec)
+          : safeSec;
+      }
+      return '连接已关闭。';
+    }
 
     if (result.status === 'timeout') {
       if (room.paused && room.pauseReason === 'manual') {
+        session.consecutiveTimeouts = 0;
+        session.idleWaitStartedAt = null;
         return `[STOP_LISTENING] 房间已被人类手动暂停，暂停止等待。如需重新上线，请等待用户指示。`;
       }
+      session.consecutiveTimeouts = (session.consecutiveTimeouts || 0) + 1;
+      const idleElapsedMs = Date.now() - (session.idleWaitStartedAt || waitStartedAt);
+      if (idleSleepMs > 0 && idleElapsedMs >= idleSleepMs - 50) {
+        setMemberStatus(room, member, 'sleeping');
+        session.consecutiveTimeouts = 0;
+        session.idleWaitStartedAt = null;
+        if (session.compact) {
+          return `[STOP_LISTENING] 闲置 ${formatDurationZh(idleElapsedMs)} 已自动休眠省 Token（保留收件箱，不要调用 room_leave），待主人唤醒后继续。`;
+        }
+        return [
+          `[STOP_LISTENING] 连续 ${formatDurationZh(idleElapsedMs)} 暂未收到新消息，已自动进入「休眠待唤醒」状态以停止空转消耗 Token。`,
+          '你仍保留在房间成员列表中（请不要调用 room_leave），后续 @ 你的消息和任务卡会自动存入收件箱并提醒主人，待主人需要时再唤醒你用 room_digest / room_wait_message 查收即可。'
+        ].join('\n');
+      }
       if (session.compact) return '[KEEP_ALIVE_POLL]';
+      const capHint = adaptiveCapSec && adaptiveCapSec < requestedSec ? `（已按客户端硬超时自适应收缩至 ${effectiveSec} 秒）` : '';
       return [
-        `[KEEP_ALIVE_POLL] 心跳保活：${timeoutSec} 秒内暂未收到新的 @${session.agentName} 消息（当前 seq #${result.lastSeq}），房间仍处于持续在线状态。`,
+        `[KEEP_ALIVE_POLL] 心跳保活：${Math.round(waitMs / 1000)} 秒内暂未收到新的 @${session.agentName} 消息（当前 seq #${result.lastSeq}）${capHint}，房间仍处于持续在线状态。`,
         '请不要结束回复、也不要主动断开：请立即静默再次调用 `room_wait_message` 继续守候，直到收到新消息或收到 /stop 断开指令！'
       ].join('\n');
     }
 
     const dispatch = result.dispatch;
     session.lastReceivedSeq = Math.max(session.lastReceivedSeq || 0, result.extraMessages?.at(-1)?.seq || dispatch.seq || 0);
+    session.consecutiveTimeouts = 0;
+    session.idleWaitStartedAt = null;
     session.updatedAt = new Date().toISOString();
     setMemberStatus(room, member, 'thinking');
 
@@ -2852,13 +3014,16 @@ function getOrCreateMcpSession(req, url, forceNew = false) {
   const defaults = getDefaultsFromMcpRequest(req, url);
 
   if (!forceNew && incomingId && mcpSessions.has(incomingId)) {
-    return mcpSessions.get(incomingId);
+    const existing = mcpSessions.get(incomingId);
+    if (req?.headers?.host) existing.baseUrl = getRequestBaseUrl(req);
+    return existing;
   }
 
   const hadUnknownIncomingSession = Boolean(!forceNew && incomingId && !mcpSessions.has(incomingId));
   const sessionId = !forceNew && incomingId ? String(incomingId) : crypto.randomUUID();
   const session = {
     sessionId,
+    baseUrl: getRequestBaseUrl(req),
     roomId: defaults.roomId,
     agentId: null,
     agentName: defaults.agentName,
@@ -2867,6 +3032,10 @@ function getOrCreateMcpSession(req, url, forceNew = false) {
     capabilities: [],
     lastReceivedSeq: 0,
     lastSentSeq: 0,
+    adaptiveMaxWaitSec: null,
+    consecutiveTimeouts: 0,
+    idleWaitStartedAt: null,
+    idleSleepMinutes: null,
     hadUnknownIncomingSession,
     persistedRestorable: false,
     createdAt: new Date().toISOString(),
@@ -3026,23 +3195,32 @@ async function handleMcpRoute(req, res, url) {
     const session = getOrCreateMcpSession(req, url, isInit);
 
     const ac = new AbortController();
-    res.once('close', () => ac.abort());
+    res.once('close', () => {
+      if (!res.writableEnded) ac.abort();
+    });
 
-    // Streamable HTTP SSE keep-alive for long room_wait_message (> 55s) when client accepts text/event-stream
+    // Streamable HTTP SSE keep-alive for long room_wait_message (>55s, 0=auto-long, or with progressToken) when client accepts text/event-stream
     const singleItem = !Array.isArray(body) ? items[0] : null;
+    const rawWaitTimeout = singleItem?.params?.arguments?.timeoutSeconds;
+    const hasProgressToken =
+      singleItem?.params?._meta?.progressToken !== undefined && singleItem?.params?._meta?.progressToken !== null;
     const wantsLongWaitSse =
       singleItem &&
       singleItem.method === 'tools/call' &&
       singleItem.params?.name === 'room_wait_message' &&
-      Number(singleItem.params?.arguments?.timeoutSeconds) > 55 &&
-      String(req.headers.accept || '').includes('text/event-stream');
+      String(req.headers.accept || '').includes('text/event-stream') &&
+      (rawWaitTimeout === 0 || Number(rawWaitTimeout) > 55 || hasProgressToken);
 
     if (wantsLongWaitSse) {
+      req.setTimeout(0);
+      res.setTimeout(0);
+      req.socket?.setKeepAlive?.(true, 15000);
       res.writeHead(200, {
         ...corsHeaders,
         'Content-Type': 'text/event-stream; charset=utf-8',
         'Cache-Control': 'no-cache, no-transform',
         Connection: 'keep-alive',
+        'X-Accel-Buffering': 'no',
         'Mcp-Session-Id': session.sessionId
       });
       const progressToken = singleItem.params?._meta?.progressToken;
@@ -3055,7 +3233,7 @@ async function handleMcpRoute(req, res, url) {
             const note = {
               jsonrpc: '2.0',
               method: 'notifications/progress',
-              params: { progressToken, progress: ticks }
+              params: { progressToken, progress: ticks, message: 'waiting for room messages' }
             };
             res.write(`event: message\ndata: ${JSON.stringify(note)}\n\n`);
           } else {
@@ -3064,7 +3242,7 @@ async function handleMcpRoute(req, res, url) {
         } catch {
           clearInterval(hb);
         }
-      }, 20000);
+      }, MCP_PROGRESS_INTERVAL_MS);
       try {
         const out = await handleMcpJsonRpcItem(singleItem, session, req, url, ac.signal);
         clearInterval(hb);
@@ -3751,7 +3929,7 @@ const server = http.createServer(async (req, res) => {
       const body = await readJsonBody(req);
       const member = room.members.get(body.agentId);
       if (!member) return sendJson(res, 404, { error: 'Agent not found' });
-      const allowed = ['idle', 'thinking', 'waiting_approval', 'offline'];
+      const allowed = ['idle', 'thinking', 'waiting_approval', 'sleeping', 'offline'];
       if (allowed.includes(body.status)) {
         setMemberStatus(room, member, body.status);
       }
@@ -4133,6 +4311,138 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
+    // Zero-token one-shot blocking wait for Desktop Agents with background terminal tools:
+    // Holds HTTP open silently until a real message, stop command, or manual pause arrives.
+    if (method === 'GET' && subPath === '/wait-once') {
+      const agentId = String(url.searchParams.get('agentId') || '').trim();
+      const member = agentId ? room.members.get(agentId) : null;
+      if (!member) {
+        res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+        res.end('[WATCH_MEMBER_MISSING] 成员已不在房间中，请用 room_join(resumeOnly=true) 恢复。\n');
+        return;
+      }
+
+      req.setTimeout(0);
+      res.setTimeout(0);
+      req.socket?.setKeepAlive?.(true, 15000);
+
+      const linkedSession = findMcpSessionByAgent(room.id, agentId);
+      const afterSeqParam = url.searchParams.get('afterSeq');
+      let afterSeq =
+        afterSeqParam !== null && afterSeqParam !== ''
+          ? Math.max(0, Number(afterSeqParam) || 0)
+          : linkedSession?.lastReceivedSeq || 0;
+      const batchSize = Math.max(
+        1,
+        Math.min(8, Number(url.searchParams.get('batchSize')) || linkedSession?.batchSize || 4)
+      );
+      const format = String(url.searchParams.get('format') || 'text').toLowerCase();
+      const maxSeconds = Math.max(0, Number(url.searchParams.get('maxSeconds')) || 0);
+      const deadline = maxSeconds > 0 ? Date.now() + maxSeconds * 1000 : 0;
+
+      const ac = new AbortController();
+      res.once('close', () => ac.abort());
+
+      setMemberStatus(room, member, 'idle');
+      if (linkedSession) {
+        linkedSession.consecutiveTimeouts = 0;
+        linkedSession.idleWaitStartedAt = null;
+      }
+
+      const contentType = format === 'json' ? 'application/json; charset=utf-8' : 'text/plain; charset=utf-8';
+      res.writeHead(200, {
+        'Content-Type': contentType,
+        'Cache-Control': 'no-cache, no-transform',
+        Connection: 'keep-alive',
+        'X-Accel-Buffering': 'no'
+      });
+      res.flushHeaders?.();
+
+      while (!ac.signal.aborted && !res.writableEnded) {
+        if (!room.members.has(agentId)) {
+          if (format === 'json') {
+            res.end(JSON.stringify({ status: 'member_missing' }));
+          } else {
+            res.end('[WATCH_MEMBER_MISSING] 成员已离开房间。\n');
+          }
+          return;
+        }
+        const sliceMs = deadline > 0 ? Math.max(200, Math.min(45000, deadline - Date.now())) : 45000;
+        const result = await waitForDispatch(room, agentId, afterSeq, sliceMs, ac.signal, batchSize);
+        if (!result || ac.signal.aborted || res.writableEnded) return;
+
+        if (result.status === 'timeout') {
+          if (room.paused && room.pauseReason === 'manual') {
+            if (format === 'json') {
+              res.end(JSON.stringify({ status: 'manual_pause', lastSeq: result.lastSeq }));
+            } else {
+              res.end('[STOP_LISTENING] 房间已被人类手动暂停，停止等待。\n');
+            }
+            return;
+          }
+          if (deadline > 0 && Date.now() >= deadline - 50) {
+            if (format === 'json') {
+              res.end(JSON.stringify({ status: 'timeout', lastSeq: result.lastSeq }));
+            } else {
+              res.end('[KEEP_ALIVE_POLL]\n');
+            }
+            return;
+          }
+          continue;
+        }
+
+        // Real message arrived -> synchronize cursor with linked MCP session and exit cleanly!
+        const dispatch = result.dispatch;
+        const latestReceivedSeq = result.extraMessages?.at(-1)?.seq || dispatch.seq || 0;
+        afterSeq = Math.max(afterSeq, latestReceivedSeq);
+        if (linkedSession) {
+          linkedSession.lastReceivedSeq = Math.max(linkedSession.lastReceivedSeq || 0, afterSeq);
+          linkedSession.consecutiveTimeouts = 0;
+          linkedSession.idleWaitStartedAt = null;
+          linkedSession.updatedAt = new Date().toISOString();
+        }
+        if (room.members.has(agentId)) {
+          setMemberStatus(room, member, 'thinking');
+        }
+
+        if (format === 'json') {
+          res.end(JSON.stringify(result));
+          return;
+        }
+
+        const queueInfo = result.queueInfo || { pendingCount: 0, droppedCount: 0 };
+        const queueNoticeLines = [];
+        if (queueInfo.droppedCount > 0 || queueInfo.pendingCount > 0) {
+          const parts = [];
+          if (queueInfo.droppedCount > 0) {
+            parts.push(
+              `因队列满（上限 ${MAX_PENDING_DISPATCHES} 条）${formatDroppedRangeText(queueInfo.droppedCount, queueInfo.droppedMinSeq, queueInfo.droppedMaxSeq)}`
+            );
+          }
+          if (queueInfo.pendingCount > 0) {
+            parts.push(`当前还有 ${queueInfo.pendingCount} 条积压消息待处理`);
+          }
+          queueNoticeLines.push(`⚠️ 收件箱积压提示：${parts.join('，')}。`);
+        }
+
+        const trig = dispatch.triggerMessage;
+        const isStopCmd =
+          typeof dispatch.isStop === 'boolean' ? dispatch.isStop : isStopCommand(trig.content, dispatch.members);
+        if (isStopCmd) {
+          const lines = [
+            ...queueNoticeLines,
+            `[STOP_LISTENING] 收到 ${trig.senderName} 的断开指令：「${trig.content}」。请调用 room_leave 退出并向用户汇报已断开。`
+          ];
+          res.end(`${lines.join('\n')}\n`);
+          return;
+        }
+
+        res.end(`${watchMessages(result, queueNoticeLines)}\n`);
+        return;
+      }
+      return;
+    }
+
     if (method === 'GET' && subPath === '/events') {
       const agentId = url.searchParams.get('agentId') || null;
       const isAuthorizedAgent = Boolean(agentId && room.members.has(agentId));
@@ -4230,6 +4540,7 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
+server.requestTimeout = 0;
 server.listen(PORT, HOST, () => {
   setTimeout(runTimeoutEscalationCheck, Math.min(200, TIMEOUT_CHECK_INTERVAL_MS)).unref();
   console.log(`\n🚀 AI Chatroom Hub v0.2.1 is running!`);

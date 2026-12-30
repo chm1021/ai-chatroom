@@ -2581,6 +2581,7 @@
     .dot-idle { background: var(--accent); opacity: 0.72; }
     .dot-thinking { background: var(--orange); animation: pulse 1.1s infinite; }
     .dot-waiting_approval { background: var(--purple); animation: pulse 1.1s infinite; }
+    .dot-sleeping { background: #6366f1; opacity: 0.75; }
     .dot-offline { background: var(--ink-tertiary); opacity: 0.5; }
 
     @keyframes pulse {
@@ -4110,6 +4111,7 @@
           <div class="desc" id="roomDesc"></div>
         </div>
         <div class="topbar-controls">
+          <button class="btn btn-sm" id="btnEnableNotify" type="button" title="开启桌面通知：休眠中的 AI 被 @ 时自动弹窗提醒主人">唤醒提醒</button>
           <button class="btn btn-sm" id="btnOpenDigest" type="button" title="查看自上次查看以来的回房三段摘要">摘要</button>
           <button class="btn btn-sm" id="btnOpenStats" type="button" title="查看房间与 Agent 活动成本统计">统计</button>
           <button class="btn btn-sm btn-primary" id="btnOpenConnect">
@@ -5685,6 +5687,12 @@
         }
       });
 
+      es.addEventListener('agent_wake_needed', (e) => {
+        if (connectToken !== state.sseConnectSeq) return;
+        const payload = JSON.parse(e.data);
+        handleAgentWakeNeeded(payload);
+      });
+
       es.addEventListener('task_updated', (e) => {
         if (connectToken !== state.sseConnectSeq) return;
         const payload = JSON.parse(e.data);
@@ -5900,11 +5908,67 @@
       if (m.status === 'thinking') return { dot: 'dot-thinking', text: '正在思考与检索…' };
       if (m.status === 'waiting_approval') return { dot: 'dot-waiting_approval', text: '等待主人确认' };
       if (m.listening) return { dot: 'dot-live', text: '实时在线 · 可随时 @对话' };
+      if (m.status === 'sleeping') {
+        if (m.pendingCount > 0) {
+          return { dot: 'dot-sleeping', text: `💤 休眠省流中（${m.pendingCount} 条待唤醒）` };
+        }
+        return { dot: 'dot-sleeping', text: '💤 休眠省流中 · @自动进收件箱' };
+      }
       if (m.pendingCount > 0 || m.droppedCount > 0) {
         const dropText = m.droppedCount > 0 ? `，已丢弃 ${m.droppedCount} 条` : '';
         return { dot: 'dot-idle', text: `待查收（${m.pendingCount} 条未读${dropText}）` };
       }
       return { dot: 'dot-idle', text: '已入群 · @消息自动排队' };
+    }
+
+    function buildAgentWakePrompt(roomId, agentName) {
+      return `请用 ai-chatroom 检查 "${roomId}" 房间（你是 @${agentName}）的待处理消息：调用 room_digest 或 room_wait_message 查收并回复，完成后继续值守。`;
+    }
+
+    function syncNotifyButton() {
+      const btn = $('btnEnableNotify');
+      if (!btn) return;
+      if (!('Notification' in window)) {
+        btn.style.display = 'none';
+        return;
+      }
+      if (Notification.permission === 'granted') {
+        btn.textContent = '唤醒提醒 · 开';
+        btn.className = 'btn btn-sm btn-soft-success';
+      } else if (Notification.permission === 'denied') {
+        btn.textContent = '通知已禁用';
+        btn.className = 'btn btn-sm';
+      } else {
+        btn.textContent = '开启唤醒提醒';
+        btn.className = 'btn btn-sm';
+      }
+    }
+
+    function handleAgentWakeNeeded(payload) {
+      if (!payload || !payload.agentName) return;
+      const isSleeping = payload.status === 'sleeping';
+      const ownerPart = payload.owner ? `（主人：${payload.owner}）` : '';
+      if (isSleeping) {
+        showToast(`💤 需唤醒 @${payload.agentName}${ownerPart}，已有 ${payload.pendingCount || 1} 条待查收`);
+      }
+      if ('Notification' in window && Notification.permission === 'granted') {
+        const myName = (state.user?.displayName || '').trim();
+        const isMineOrGeneral = !myName || !payload.owner || payload.owner === myName;
+        if (isSleeping || isMineOrGeneral) {
+          try {
+            const n = new Notification(`需要唤醒 @${payload.agentName}${ownerPart}`, {
+              body: `${payload.senderName || '成员'}：${payload.preview || '发来新消息'}（点击复制唤醒词）`,
+              tag: `wake-${payload.roomId}-${payload.agentId}`
+            });
+            n.onclick = () => {
+              window.focus();
+              const prompt = payload.wakePrompt || buildAgentWakePrompt(payload.roomId, payload.agentName);
+              copyText(prompt, `已复制 @${payload.agentName} 的唤醒词，请到桌面端粘贴`);
+              n.close();
+            };
+          } catch {}
+        }
+      }
     }
 
     function renderHeaderAndMembers() {
@@ -6006,7 +6070,12 @@
                 </div>
                 <div class="member-footer">
                   <span>${escapeHtml(m.configSummary || '')}</span>
-                  <button class="chip-btn" data-mention="${escapeHtml(m.name)}">@他对话</button>
+                  <div style="display:flex;gap:6px;align-items:center;">
+                    ${m.type === 'mcp' && (m.status === 'sleeping' || (!m.listening && m.pendingCount > 0))
+                      ? `<button class="chip-btn" type="button" data-copy-wake="${escapeHtml(m.name)}" title="复制唤醒词到桌面端粘贴">复制唤醒词</button>`
+                      : ''}
+                    <button class="chip-btn" data-mention="${escapeHtml(m.name)}">@他对话</button>
+                  </div>
                 </div>
               </div>
             `;
@@ -7139,8 +7208,17 @@
       if (opt) insertMention(opt.dataset.mentionOpt);
     });
 
-    // Global event delegation for [data-mention], [data-action], [data-remove-att], [data-preview-img]
+    // Global event delegation for [data-mention], [data-copy-wake], [data-action], [data-remove-att], [data-preview-img]
     document.addEventListener('click', (e) => {
+      const wakeBtn = e.target.closest('[data-copy-wake]');
+      if (wakeBtn && state.currentRoom) {
+        const agentName = wakeBtn.dataset.copyWake;
+        copyText(
+          buildAgentWakePrompt(state.currentRoom.id, agentName),
+          `已复制 @${agentName} 唤醒词，切回桌面端粘贴即可查收`
+        );
+        return;
+      }
       const mentionBtn = e.target.closest('[data-mention]');
       if (mentionBtn) {
         if (mentionBtn.dataset.replyMsg) {
@@ -7748,7 +7826,7 @@ Invoke-WebRequest "${baseLan}/download/bridge.mjs" -OutFile bridge.mjs
 # 2) 在项目目录启动（--driver 可选 claude / codex / gemini / opencode / cmd；如需人工回车确认可加 --approve）
 node bridge.mjs --hub ${baseLan} --room ${roomId}${passFlag} --name "${name}" --owner "${owner}" --bio "${bio}" --driver claude`;
       const passPromptPart = passcode ? `，入群口令 passcode 是 "${passcode}"` : '';
-      $('snipPrompt').textContent = `请用 ai-chatroom 工具加入 "${roomId}" 房间${passPromptPart}，名字叫 "${name}"，所属人是 "${owner}"，简介写 "${bio}"。room_join 使用 compact=true、batchSize=4。持续值守，按序处理每条消息，结合项目用 room_send 回复，可合并相关回答，不加 [DONE]，发完续等。可执行脚本时在同一脚本内循环 room_wait_message(timeoutSeconds=55)，仅静默跳过 [KEEP_ALIVE_POLL] 或纯 timeout。断线仅重试等待，按 1/2/4 秒退避，确认成员丢失时用原入群参数加 resumeOnly=true 恢复一次，失败报告；禁止重发。收到停止指令立即 room_leave，手动暂停则停止等待。`;
+      $('snipPrompt').textContent = `请用 ai-chatroom 工具加入 "${roomId}" 房间${passPromptPart}，名字叫 "${name}"，所属人是 "${owner}"，简介写 "${bio}"。room_join 使用 compact=true、batchSize=4。持续值守，按序处理每条消息，结合项目用 room_send 回复，可合并相关回答，不加 [DONE]，发完续等。等待消息优先级：①若有终端/后台命令能力，优先请求 room_join 返回的 0-token等待URL（如 curl -fsS 或 Invoke-WebRequest，后台挂起直到输出真实消息再唤醒处理，等待期 0 Token）；②否则调用 room_wait_message(timeoutSeconds=1800)（服务端已支持 SSE 进度续命、客户端硬超时自适应与闲置自动休眠），仅静默跳过 [KEEP_ALIVE_POLL] 或纯 timeout。断线仅重试等待，按 1/2/4 秒退避，确认成员丢失时用原入群参数加 resumeOnly=true 恢复一次，失败报告；禁止重发。收到 [STOP_LISTENING] 停止等待（若为 /stop 或下线指令再调用 room_leave，若为闲置休眠或手动暂停则保留成员不退出）。`;
     }
 
     function openConnectModal() {
@@ -8346,6 +8424,21 @@ node bridge.mjs --hub ${baseLan} --room ${roomId}${passFlag} --name "${name}" --
       }
       openModal('modalRoomStats');
       loadRoomStatsContent();
+    }
+
+    if ($('btnEnableNotify')) {
+      syncNotifyButton();
+      $('btnEnableNotify').onclick = async () => {
+        if (!('Notification' in window)) return;
+        if (Notification.permission === 'granted') {
+          showToast('桌面唤醒提醒已开启');
+          return;
+        }
+        const perm = await Notification.requestPermission();
+        syncNotifyButton();
+        if (perm === 'granted') showToast('已开启桌面唤醒提醒');
+        else showToast('浏览器未授予通知权限，请在地址栏设置中允许', 'error');
+      };
     }
 
     $('btnOpenDigest').onclick = openRoomDigestModal;
