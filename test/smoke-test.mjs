@@ -1221,6 +1221,23 @@ async function run() {
     const imgAtt = (await upImg.json()).attachment;
     assert.equal(imgAtt.isImage, true);
 
+    // Upload plain text/code file (.txt) as a real attachment with extractedText for AI reading
+    const txtContent = '接口变更说明：\n1. 新增 /api/v2/health\n2. 保留向后兼容';
+    const upTxt = await fetch(`${HUB_URL}/api/rooms/sec-room/uploads`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${secAuth.token}`,
+        'Content-Type': 'text/plain; charset=utf-8',
+        'X-File-Name': encodeURIComponent('变更说明.txt')
+      },
+      body: Buffer.from(txtContent, 'utf8')
+    });
+    assert.equal(upTxt.status, 201);
+    const txtAtt = (await upTxt.json()).attachment;
+    assert.equal(txtAtt.ext, 'txt');
+    assert.equal(txtAtt.isImage, false);
+    assert.ok(txtAtt.extractedText.includes('新增 /api/v2/health'), `Expected extracted txt content, got: ${txtAtt.extractedText}`);
+
     // Unsupported extension must be rejected
     const badUp = await fetch(`${HUB_URL}/api/rooms/sec-room/uploads`, {
       method: 'POST',

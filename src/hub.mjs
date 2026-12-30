@@ -144,16 +144,36 @@ function buildWakePrompt(roomId, agentName) {
   return `请用 ai-chatroom 检查 "${roomId}" 房间（你是 @${agentName}）的待处理消息：调用 room_digest 或 room_wait_message 查收并回复，完成后继续值守。`;
 }
 
+const TEXT_UPLOAD_EXTS = [
+  'txt', 'md', 'markdown', 'json', 'jsonl', 'csv', 'tsv', 'xml', 'yaml', 'yml', 'toml', 'ini', 'log', 'sql',
+  'html', 'htm', 'css', 'scss', 'less', 'js', 'mjs', 'cjs', 'ts', 'tsx', 'jsx', 'vue', 'svelte',
+  'py', 'java', 'kt', 'go', 'rs', 'c', 'cpp', 'cc', 'h', 'hpp', 'cs', 'php', 'rb', 'swift',
+  'sh', 'bash', 'ps1', 'conf', 'properties', 'gradle', 'env', 'diff', 'patch'
+];
+
 const ALLOWED_UPLOAD_TYPES = {
-  png: { mime: 'image/png', isImage: true },
-  jpg: { mime: 'image/jpeg', isImage: true },
-  jpeg: { mime: 'image/jpeg', isImage: true },
-  webp: { mime: 'image/webp', isImage: true },
-  gif: { mime: 'image/gif', isImage: true },
-  pdf: { mime: 'application/pdf', isImage: false },
-  docx: { mime: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', isImage: false },
-  doc: { mime: 'application/msword', isImage: false }
+  png: { mime: 'image/png', isImage: true, isText: false },
+  jpg: { mime: 'image/jpeg', isImage: true, isText: false },
+  jpeg: { mime: 'image/jpeg', isImage: true, isText: false },
+  webp: { mime: 'image/webp', isImage: true, isText: false },
+  gif: { mime: 'image/gif', isImage: true, isText: false },
+  pdf: { mime: 'application/pdf', isImage: false, isText: false },
+  docx: { mime: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', isImage: false, isText: false },
+  doc: { mime: 'application/msword', isImage: false, isText: false },
+  ...Object.fromEntries(TEXT_UPLOAD_EXTS.map((ext) => [ext, { mime: 'text/plain; charset=utf-8', isImage: false, isText: true }]))
 };
+
+function extractPlainTextUpload(buffer, maxChars = 24000) {
+  try {
+    let text = buffer.toString('utf8').replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n');
+    if (text.length > maxChars) {
+      text = `${text.slice(0, maxChars)}\n…(正文已截断，完整内容请下载附件)`;
+    }
+    return text.trim();
+  } catch {
+    return '';
+  }
+}
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -467,12 +487,12 @@ function saveRoomUpload(room, { filename, mimeType, buffer }) {
   const ext = (safeName.split('.').pop() || '').toLowerCase();
   const typeInfo = ALLOWED_UPLOAD_TYPES[ext];
   if (!typeInfo) {
-    throw new Error(`暂不支持该文件格式（.${ext || '未知'}），支持图片（png/jpg/webp/gif）、PDF、Word（docx/doc）`);
+    throw new Error(`暂不支持该文件格式（.${ext || '未知'}），支持图片（png/jpg/webp/gif）、PDF、Word（docx/doc）及常见文本/代码文件`);
   }
 
   const id = crypto.randomUUID();
   const accessKey = crypto.randomBytes(16).toString('hex');
-  const extractedText = ext === 'docx' ? extractDocxText(buffer) : '';
+  const extractedText = ext === 'docx' ? extractDocxText(buffer) : typeInfo.isText ? extractPlainTextUpload(buffer) : '';
   const meta = {
     id,
     name: safeName,
@@ -1252,7 +1272,28 @@ function reportQueueOverflows(room, deliveries) {
 }
 
 function routeAfterMessage(room, msg, mentionAll) {
-  const onlineAgents = [...room.members.values()].filter((m) => m.status !== 'offline');
+  const allMembers = [...room.members.values()];
+  const onlineAgents = allMembers.filter((m) => m.status !== 'offline');
+
+  // If someone explicitly @mentions an offline MCP agent, queue it for when they return and emit wake alert!
+  if (msg.mentions.length > 0) {
+    const offlineMentionedMcp = allMembers.filter(
+      (m) => m.type === 'mcp' && m.status === 'offline' && msg.mentions.includes(m.name) && m.id !== msg.senderId
+    );
+    if (offlineMentionedMcp.length > 0) {
+      for (const target of offlineMentionedMcp) {
+        enqueueDispatch(room, target, msg, { dispatchMode: 'explicit' });
+      }
+      const desc = offlineMentionedMcp
+        .map((m) => (m.owner ? `@${m.name}(主人:${m.owner})` : `@${m.name}`))
+        .join('、');
+      postSystemMessage(
+        room,
+        `🔔 ${desc} 当前已离线，消息已存入收件箱并触发唤醒提醒（请主人在桌面端重新上线查收）。`
+      );
+    }
+  }
+
   if (onlineAgents.length === 0) return;
 
   if (msg.senderType === 'human') {
