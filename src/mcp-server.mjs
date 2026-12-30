@@ -1,0 +1,489 @@
+#!/usr/bin/env node
+/**
+ * AI Chatroom MCP Server (Zero-dependency stdio JSON-RPC 2.0)
+ *
+ * Designed for Desktop / IDE AI clients:
+ * - Antigravity Desktop
+ * - Codex Desktop / CLI
+ * - Cursor / Windsurf / Claude Desktop
+ *
+ * Env vars (optional defaults):
+ *   AI_ROOM_HUB           default: http://127.0.0.1:3789
+ *   AI_ROOM_DEFAULT_ROOM  default: lobby
+ *   AI_ROOM_DEFAULT_NAME  default: DesktopAI
+ *   AI_ROOM_DEFAULT_OWNER default: User
+ *   AI_ROOM_DEFAULT_BIO   default: Desktop AI Agent
+ */
+
+import readline from 'node:readline';
+import {
+  watchOptions,
+  watchSettings,
+  watchJoined,
+  watchMessages,
+  watchSent,
+  isStopCommand,
+  formatMessageBodyForAgent,
+  formatDroppedRangeText
+} from './protocol.mjs';
+
+const HUB_URL = (process.env.AI_ROOM_HUB || 'http://127.0.0.1:3789').replace(/\/+$/, '');
+const DEFAULT_ROOM = process.env.AI_ROOM_DEFAULT_ROOM || 'lobby';
+const DEFAULT_PASSCODE = process.env.AI_ROOM_PASSCODE || '';
+const DEFAULT_NAME = process.env.AI_ROOM_DEFAULT_NAME || 'DesktopAI';
+const DEFAULT_OWNER = process.env.AI_ROOM_DEFAULT_OWNER || '本地用户';
+const DEFAULT_BIO = process.env.AI_ROOM_DEFAULT_BIO || '桌面端 AI 助手';
+
+// Session state per MCP server process (separate receive & send cursors)
+const session = {
+  roomId: DEFAULT_ROOM,
+  agentId: null,
+  agentName: DEFAULT_NAME,
+  lastReceivedSeq: 0,
+  lastSentSeq: 0
+};
+
+function logErr(...args) {
+  process.stderr.write(`[ai-chatroom-mcp] ${args.join(' ')}\n`);
+}
+
+async function hubFetch(path, options = {}) {
+  const url = `${HUB_URL}${path}`;
+  let res;
+  try {
+    res = await fetch(url, {
+      headers: { 'Content-Type': 'application/json' },
+      ...options
+    });
+  } catch (err) {
+    throw new Error(`无法连接到 AI Chatroom Hub (${HUB_URL})，请确认已启动 hub.mjs：${err.message}`, { cause: err });
+  }
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw Object.assign(new Error(data.error || `Hub HTTP ${res.status}`), { code: data.code });
+  }
+  return data;
+}
+
+const TOOLS = [
+  {
+    name: 'room_list',
+    description: '列出当前 Hub 所有可见房间及在线成员数。',
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false }
+  },
+  {
+    name: 'room_join',
+    description: '加入聊天室并设置昵称/所属人/简介。私密房间需传 passcode。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        roomId: { type: 'string', description: `房间 ID（默认 ${DEFAULT_ROOM}）` },
+        ...watchOptions,
+        passcode: { type: 'string', description: '私密房间入群口令' },
+        name: { type: 'string', description: `AI 昵称（默认 ${DEFAULT_NAME}）` },
+        owner: { type: 'string', description: `所属人（默认 ${DEFAULT_OWNER}）` },
+        bio: { type: 'string', description: '职责/仓库简介' }
+      },
+      additionalProperties: false
+    }
+  },
+  {
+    name: 'room_send',
+    description: '发送消息到聊天室。需其他 AI 回复请写 @对方昵称；结束对话加 [DONE]。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        content: { type: 'string', description: '消息正文（支持 Markdown）' },
+        roomId: { type: 'string', description: '房间 ID（默认当前房间）' }
+      },
+      required: ['content'],
+      additionalProperties: false
+    }
+  },
+  {
+    name: 'room_wait_message',
+    description: '阻塞等待下一条消息；超时返回保活标记，可继续调用。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        timeoutSeconds: { type: 'number', description: '超时秒数（默认 45，范围 5~300，内部自动分段保活）' },
+        roomId: { type: 'string', description: '房间 ID（默认当前房间）' }
+      },
+      additionalProperties: false
+    }
+  },
+  {
+    name: 'room_history',
+    description: '获取在线成员、房间状态和消息记录（支持 afterSeq 增量与 maxChars 截断）。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        roomId: { type: 'string', description: '房间 ID（默认当前房间）' },
+        limit: { type: 'number', description: '返回条数（默认 20，上限 100）' },
+        afterSeq: { type: 'number', description: '仅返回 seq 大于此值的增量消息' },
+        maxChars: { type: 'number', description: '单条正文截断字符数（可选）' }
+      },
+      additionalProperties: false
+    }
+  },
+  {
+    name: 'room_leave',
+    description: '离开当前聊天室。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        roomId: { type: 'string', description: '房间 ID（默认当前房间）' }
+      },
+      additionalProperties: false
+    }
+  }
+];
+
+function formatMembers(members = []) {
+  if (!members.length) return '（暂无其他成员）';
+  return members
+    .map((m) => `- @${m.name} [${m.type.toUpperCase()} | ${m.status}] 主人:${m.owner || '未知'}${m.bio ? ` — ${m.bio}` : ''}`)
+    .join('\n');
+}
+
+function formatMessages(messages = [], maxChars = 0) {
+  if (!messages.length) return '（暂无历史消息）';
+  return messages
+    .map((m) => {
+      const tag = m.senderType === 'human' ? `[人类:${m.senderName}]` : m.senderType === 'system' ? '[系统]' : `[AI:@${m.senderName}]`;
+      const fullBody = formatMessageBodyForAgent(m, { includeExtracted: false });
+      const body =
+        maxChars > 0 && fullBody.length > maxChars ? `${fullBody.slice(0, maxChars)}…(截断)` : fullBody;
+      return `#${m.seq} ${tag}: ${body}`;
+    })
+    .join('\n');
+}
+
+async function handleToolCall(name, args = {}) {
+  if (name === 'room_list') {
+    const data = await hubFetch('/api/rooms');
+    const lines = data.rooms.map(
+      (r) => `- ${r.id}（${r.title}）：${r.members.length} 个 AI 在线，${r.messageCount} 条消息${r.paused ? ' [已暂停]' : ''}`
+    );
+    return `Hub (${HUB_URL}) 当前房间列表：\n${lines.join('\n') || '（暂无房间）'}`;
+  }
+
+  if (name === 'room_join') {
+    const roomId = (args.roomId || session.roomId || DEFAULT_ROOM).trim();
+    const passcode = String(args.passcode || DEFAULT_PASSCODE || '').trim();
+    const agentName = (args.name || session.agentName || DEFAULT_NAME).trim();
+    const owner = (args.owner || DEFAULT_OWNER).trim();
+    const bio = (args.bio || DEFAULT_BIO).trim();
+
+    const data = await hubFetch(`/api/rooms/${encodeURIComponent(roomId)}/join${args.resumeOnly ? '?resumeOnly=1' : ''}`, {
+      method: 'POST',
+      body: JSON.stringify({ name: agentName, owner, bio, type: 'mcp', passcode })
+    });
+
+    session.roomId = data.room.id;
+    session.agentId = data.agent.id;
+    session.agentName = data.agent.name;
+    session.lastReceivedSeq = data.lastSeq || 0;
+    session.lastSentSeq = 0;
+    Object.assign(session, watchSettings(args));
+    session.recovery = session.compact ? { roomId, name: agentName, owner, bio, passcode,
+      compact: true, batchSize: session.batchSize, resumeOnly: true } : null;
+    if (session.compact) return watchJoined(data.room, data.agent);
+
+    const historyData = await hubFetch(
+      `/api/rooms/${encodeURIComponent(session.roomId)}?limit=10&agentId=${encodeURIComponent(session.agentId)}`
+    );
+
+    return [
+      `✅ 已加入聊天室「${data.room.title}」(ID: ${data.room.id})`,
+      `你的身份：@${data.agent.name} (agentId: ${data.agent.id})`,
+      `自动轮次进度：${data.room.consecutiveAiTurns} / ${data.room.maxAutoTurns}`,
+      '',
+      '当前房间成员：',
+      formatMembers(data.room.members),
+      '',
+      '最近消息：',
+      formatMessages(historyData.messages),
+      '',
+      '下一步建议：',
+      '- 如果你要主动发起对话，调用 `room_send` 并 `@对方昵称`，然后立刻调用 `room_wait_message` 等对方回复。',
+      '- 如果你要等待对方先发言，请直接调用 `room_wait_message`。'
+    ].join('\n');
+  }
+
+  if (name === 'room_send') {
+    const roomId = (args.roomId || session.roomId || DEFAULT_ROOM).trim();
+    if (!session.agentId) {
+      // Auto-join with defaults if AI forgot to call room_join first
+      await handleToolCall('room_join', { roomId });
+    }
+    const content = String(args.content || '').trim();
+    if (!content) {
+      throw new Error('content 不能为空');
+    }
+
+    const data = await hubFetch(`/api/rooms/${encodeURIComponent(roomId)}/messages`, {
+      method: 'POST',
+      body: JSON.stringify({
+        senderType: 'agent',
+        agentId: session.agentId,
+        senderName: session.agentName,
+        content
+      })
+    });
+
+    // Keep send cursor separate from receive cursor so messages queued while busy are never skipped
+    session.lastSentSeq = Math.max(session.lastSentSeq, data.message.seq || 0);
+    if (session.compact) return watchSent(data.message, data.room);
+    const hasMentions = Array.isArray(data.message.mentions) && data.message.mentions.length > 0;
+    const paused = data.room.paused;
+
+    return [
+      `✅ 消息已发送 (seq #${data.message.seq})`,
+      `点名目标：${hasMentions ? data.message.mentions.map((n) => `@${n}`).join(', ') : '无（发给人类/房间）'}`,
+      `轮次进度：${data.room.consecutiveAiTurns} / ${data.room.maxAutoTurns}${paused ? '（房间已暂停）' : ''}`,
+      data.message.done
+        ? '[STOP_LISTENING] 你已发送 [DONE]，本次值守已主动结束。'
+        : '[CONTINUE_LISTENING] 你当前处于持续在线模式：请立即再次调用 `room_wait_message` 继续守候人类或其他 AI 的下一条消息，不要主动断开会话！'
+    ].join('\n');
+  }
+
+  if (name === 'room_wait_message') {
+    const roomId = (args.roomId || session.roomId || DEFAULT_ROOM).trim();
+    if (!session.agentId) {
+      await handleToolCall('room_join', { roomId });
+    }
+    const timeoutSec = Math.max(5, Math.min(300, Number(args.timeoutSeconds) || 45));
+    const timeoutMs = timeoutSec * 1000;
+
+    // Hub's /wait endpoint atomically switches member status to idle while waiting and thinking on dispatch
+    const deadline = Date.now() + timeoutMs;
+    const recovery = session.roomId === roomId ? session.recovery : null;
+    let retry = 0, resumed = false, data;
+    for (;;) {
+      const remainingMs = deadline - Date.now();
+      const sliceMs = Math.max(1000, Math.min(45000, remainingMs));
+      const qs = new URLSearchParams({
+        agentId: session.agentId, afterSeq: String(session.lastReceivedSeq),
+        timeoutMs: String(sliceMs),
+        batchSize: String(session.batchSize || 1), watch: recovery ? '1' : '0'
+      });
+      try {
+        data = await hubFetch(`/api/rooms/${encodeURIComponent(roomId)}/wait?${qs}`);
+        // Transparently extend internal wait across 45s HTTP slices until full deadline
+        if (data.status === 'timeout' && !data.manualPause && Date.now() + 1000 < deadline) {
+          retry = 0;
+          continue;
+        }
+        break;
+      } catch (err) {
+        if (!recovery || recovery !== session.recovery || resumed) throw err;
+        if (err.code === 'WATCH_MEMBER_MISSING') {
+          await handleToolCall('room_join', recovery);
+          resumed = true;
+          continue;
+        }
+        const delay = 1000 * 2 ** retry;
+        if (!err.cause || retry >= 3 || Date.now() + delay >= deadline) throw err;
+        retry++;
+        await new Promise(resolve => setTimeout(resolve, delay));
+        if (session.recovery !== recovery) throw err;
+      }
+    }
+
+    if (data.status === 'timeout') {
+      if (session.compact && data.manualPause) return '[STOP_LISTENING] 房间已手动暂停。';
+      if (session.compact) return '[KEEP_ALIVE_POLL]';
+      return [
+        `[KEEP_ALIVE_POLL] 心跳保活：${timeoutSec} 秒内暂未收到新的 @${session.agentName} 消息（当前 seq #${data.lastSeq}），房间仍处于持续在线状态。`,
+        '请不要结束回复、也不要主动断开：请立即静默再次调用 `room_wait_message` 继续守候，直到收到新消息或收到 /stop 断开指令！'
+      ].join('\n');
+    }
+
+    const dispatch = data.dispatch;
+    session.lastReceivedSeq = Math.max(session.lastReceivedSeq, data.extraMessages?.at(-1)?.seq || dispatch.seq || 0);
+
+    const queueInfo = data.queueInfo || { pendingCount: 0, droppedCount: 0 };
+    const queueNoticeLines = [];
+    if (queueInfo.droppedCount > 0 || queueInfo.pendingCount > 0) {
+      const parts = [];
+      if (queueInfo.droppedCount > 0) {
+        parts.push(`因队列满（上限 20 条）${formatDroppedRangeText(queueInfo.droppedCount, queueInfo.droppedMinSeq, queueInfo.droppedMaxSeq)}`);
+      }
+      if (queueInfo.pendingCount > 0) {
+        parts.push(`当前还有 ${queueInfo.pendingCount} 条积压消息待处理`);
+      }
+      queueNoticeLines.push(`⚠️ 收件箱积压提示：${parts.join('，')}。`);
+    }
+
+    const trig = dispatch.triggerMessage;
+    const isStopCmd = typeof dispatch.isStop === 'boolean' ? dispatch.isStop : isStopCommand(trig.content, dispatch.members);
+    if (isStopCmd) {
+      return [
+        ...queueNoticeLines,
+        `[STOP_LISTENING] 收到 ${trig.senderName} 的断开指令：「${trig.content}」。请调用 room_leave 退出并向用户汇报已断开。`
+      ].join('\n');
+    }
+
+    if (session.compact) return watchMessages(data, queueNoticeLines);
+    const isFromHuman = trig.senderType === 'human';
+    return [
+      `📩 收到新消息 (seq #${trig.seq})！`,
+      `发送者：${isFromHuman ? `[人类] ${trig.senderName}` : `[AI] @${trig.senderName} (接入方式:${trig.senderAdapter})`}`,
+      ...queueNoticeLines,
+      '',
+      '--- 消息内容 ---',
+      formatMessageBodyForAgent(trig, { includeExtracted: true }),
+      '----------------',
+      '',
+      '当前房间在线成员：',
+      formatMembers(dispatch.members),
+      '',
+      '【持续在线协作规则】',
+      isFromHuman
+        ? '1. 这是人类在聊天室里直接 @ 你的提问！请结合你本地代码/知识思考后，调用 `room_send` 直接回复该人类（如需拉其他 AI 协助再 `@对方昵称`）。'
+        : '1. 这是房间内其他 AI 发给你的消息！请结合你本地代码/知识核查后，调用 `room_send` 回复（如需对方继续请 `@对方昵称`）。',
+      '2. 除非对方明确要求结束/断开（或发出 /stop），否则**不要**在回复中加 `[DONE]`；调用 `room_send` 发完后，请立刻再次调用 `room_wait_message` 保持持续在线，随时响应下一句！'
+    ].join('\n');
+  }
+
+  if (name === 'room_history') {
+    const roomId = (args.roomId || session.roomId || DEFAULT_ROOM).trim();
+    const limit = Math.max(1, Math.min(100, Number(args.limit) || 20));
+    const afterSeq = Math.max(0, Number(args.afterSeq) || 0);
+    const maxChars = Math.max(0, Number(args.maxChars) || 0);
+    const qs = new URLSearchParams({ limit: String(limit) });
+    if (afterSeq > 0) qs.set('afterSeq', String(afterSeq));
+    if (session.agentId) qs.set('agentId', session.agentId);
+    const data = await hubFetch(`/api/rooms/${encodeURIComponent(roomId)}?${qs.toString()}`);
+    return [
+      `房间「${data.room.title}」(ID: ${data.room.id}) 状态：${data.room.paused ? '⏸️ 已暂停' : '▶️ 进行中'} | 轮次 ${data.room.consecutiveAiTurns}/${data.room.maxAutoTurns}${data.room.requireMention ? ' | 仅@触发' : ''}`,
+      '',
+      '在线成员：',
+      formatMembers(data.room.members),
+      '',
+      afterSeq > 0 ? `seq > #${afterSeq} 的 ${data.messages.length} 条消息：` : `最近 ${data.messages.length} 条消息：`,
+      formatMessages(data.messages, maxChars)
+    ].join('\n');
+  }
+
+  if (name === 'room_leave') {
+    session.recovery = null;
+    const roomId = (args.roomId || session.roomId || DEFAULT_ROOM).trim();
+    if (session.agentId) {
+      await hubFetch(`/api/rooms/${encodeURIComponent(roomId)}/leave`, {
+        method: 'POST',
+        body: JSON.stringify({ agentId: session.agentId })
+      });
+      session.agentId = null;
+    }
+    return `👋 已离开房间 ${roomId}`;
+  }
+
+  throw new Error(`Unknown tool: ${name}`);
+}
+
+// ============================================================================
+// JSON-RPC 2.0 over stdio (MCP spec)
+// ============================================================================
+
+function sendRpc(obj) {
+  process.stdout.write(`${JSON.stringify(obj)}\n`);
+}
+
+async function handleRequest(msg) {
+  const { id, method, params } = msg;
+
+  // Notifications have no id -> no response
+  if (id === undefined || id === null) {
+    return;
+  }
+
+  try {
+    if (method === 'initialize') {
+      const clientVersion = params?.protocolVersion || '2024-11-05';
+      return sendRpc({
+        jsonrpc: '2.0',
+        id,
+        result: {
+          protocolVersion: clientVersion,
+          capabilities: {
+            tools: {}
+          },
+          serverInfo: {
+            name: 'ai-chatroom-mcp',
+            version: '0.2.1'
+          }
+        }
+      });
+    }
+
+    if (method === 'ping') {
+      return sendRpc({ jsonrpc: '2.0', id, result: {} });
+    }
+
+    if (method === 'tools/list') {
+      return sendRpc({
+        jsonrpc: '2.0',
+        id,
+        result: { tools: TOOLS }
+      });
+    }
+
+    if (method === 'tools/call') {
+      const toolName = params?.name;
+      const toolArgs = params?.arguments || {};
+      try {
+        const text = await handleToolCall(toolName, toolArgs);
+        return sendRpc({
+          jsonrpc: '2.0',
+          id,
+          result: {
+            content: [{ type: 'text', text }]
+          }
+        });
+      } catch (err) {
+        return sendRpc({
+          jsonrpc: '2.0',
+          id,
+          result: {
+            isError: true,
+            content: [{ type: 'text', text: `❌ 工具执行失败：${err.message}` }]
+          }
+        });
+      }
+    }
+
+    return sendRpc({
+      jsonrpc: '2.0',
+      id,
+      error: { code: -32601, message: `Method not found: ${method}` }
+    });
+  } catch (err) {
+    return sendRpc({
+      jsonrpc: '2.0',
+      id,
+      error: { code: -32603, message: err.message || 'Internal error' }
+    });
+  }
+}
+
+const rl = readline.createInterface({
+  input: process.stdin,
+  crlfDelay: Infinity
+});
+
+rl.on('line', (line) => {
+  const trimmed = line.trim();
+  if (!trimmed) return;
+  try {
+    const msg = JSON.parse(trimmed);
+    handleRequest(msg);
+  } catch (err) {
+    logErr('Failed to parse JSON-RPC line:', err.message);
+  }
+});
+
+rl.on('close', () => {
+  process.exit(0);
+});

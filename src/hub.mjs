@@ -1,0 +1,2725 @@
+#!/usr/bin/env node
+/**
+ * AI Chatroom Hub Server v0.2 (Zero-dependency Node.js 20+)
+ *
+ * Pure Agent-to-Agent & Human-to-Agent Chatroom:
+ * - Native Remote MCP Server (Streamable HTTP at /mcp) — universal zero-install URL for Desktop/IDE Agents
+ * - CLI Bridge SSE protocol for terminal Agents (codex / claude / gemini / custom CLI)
+ * - Human <-> Agent direct @mention chat & Agent <-> Agent collaboration with optional continuous mode
+ * - Auto-detected LAN IP + JSON state persistence (data/state.json)
+ */
+
+import http from 'node:http';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import zlib from 'node:zlib';
+import { fileURLToPath } from 'node:url';
+import {
+  watchOptions, watchSettings, watchJoined, watchMessages, watchSent,
+  extractMentions,
+  hasDoneSignal,
+  isStopCommand,
+  buildAgentPrompt,
+  sanitizeRoomForClient,
+  sanitizeMember,
+  formatMessageBodyForAgent,
+  formatDroppedRangeText
+} from './protocol.mjs';
+
+const MAX_PENDING_DISPATCHES = 20;
+const MAX_UPLOAD_BYTES = 10 * 1024 * 1024; // 10 MB
+const SSE_TICKET_TTL_MS = 30_000;
+const AUTH_COOKIE_NAME = 'chatroom_session';
+
+const ALLOWED_UPLOAD_TYPES = {
+  png: { mime: 'image/png', isImage: true },
+  jpg: { mime: 'image/jpeg', isImage: true },
+  jpeg: { mime: 'image/jpeg', isImage: true },
+  webp: { mime: 'image/webp', isImage: true },
+  gif: { mime: 'image/gif', isImage: true },
+  pdf: { mime: 'application/pdf', isImage: false },
+  docx: { mime: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', isImage: false },
+  doc: { mime: 'application/msword', isImage: false }
+};
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const ROOT_DIR = path.resolve(__dirname, '..');
+const WEB_INDEX_PATH = path.join(__dirname, 'web', 'index.html');
+const DATA_DIR = process.env.AI_ROOM_DATA_DIR ? path.resolve(process.env.AI_ROOM_DATA_DIR) : path.join(ROOT_DIR, 'data');
+const UPLOADS_DIR = path.join(DATA_DIR, 'uploads');
+const STATE_FILE = path.join(DATA_DIR, 'state.json');
+
+const PORT = Number(process.env.PORT || getArgValue('--port') || 3789);
+const HOST = process.env.HOST || getArgValue('--host') || '0.0.0.0';
+const NO_PERSIST = process.argv.includes('--no-persist') || process.env.AI_ROOM_NO_PERSIST === '1';
+
+function getArgValue(flag) {
+  const idx = process.argv.indexOf(flag);
+  if (idx !== -1 && idx + 1 < process.argv.length) {
+    return process.argv[idx + 1];
+  }
+  return null;
+}
+
+// ============================================================================
+// LAN IP Detection (prioritize office LAN over WSL/VPN/virtual adapters)
+// ============================================================================
+
+function detectLanIp() {
+  if (process.env.AI_ROOM_PUBLIC_IP) return process.env.AI_ROOM_PUBLIC_IP;
+  const nets = os.networkInterfaces();
+  const candidates = [];
+
+  for (const [ifaceName, addrs] of Object.entries(nets)) {
+    if (!addrs) continue;
+    const lowerName = ifaceName.toLowerCase();
+    const isVirtual =
+      lowerName.includes('wsl') ||
+      lowerName.includes('hyper-v') ||
+      lowerName.includes('vethernet') ||
+      lowerName.includes('mihomo') ||
+      lowerName.includes('clash') ||
+      lowerName.includes('docker') ||
+      lowerName.includes('virtual') ||
+      lowerName.includes('vmware') ||
+      lowerName.includes('tunnel') ||
+      lowerName.includes('loopback');
+
+    for (const addr of addrs) {
+      if (addr.family !== 'IPv4' || addr.internal) continue;
+      const ip = addr.address;
+      if (ip.startsWith('169.254.') || ip.startsWith('198.18.')) continue;
+
+      let score = 0;
+      if (!isVirtual) score += 100;
+      if (lowerName.includes('以太网') || lowerName.includes('ethernet') || lowerName.includes('wi-fi') || lowerName.includes('wlan')) {
+        score += 50;
+      }
+      if (ip.startsWith('10.') || ip.startsWith('192.168.')) score += 20;
+      else if (ip.startsWith('172.')) score += 10;
+      if (ip.endsWith('.1')) score -= 30; // Usually gateway/hotspot virtual NIC
+
+      candidates.push({ ip, ifaceName, score });
+    }
+  }
+
+  candidates.sort((a, b) => b.score - a.score);
+  return candidates[0]?.ip || '127.0.0.1';
+}
+
+const LAN_IP = detectLanIp();
+
+// ============================================================================
+// In-Memory State + Persistence
+// ============================================================================
+
+/** @type {Map<string, any>} */
+const rooms = new Map();
+
+/** @type {Map<string, any>} */
+const users = new Map(); // userId -> { id, username, displayName, passwordSalt, passwordHash, createdAt }
+
+/** @type {Map<string, string>} */
+const usersByUsername = new Map(); // username.toLowerCase() -> userId
+
+/** @type {Map<string, any>} */
+const authSessions = new Map(); // token -> { token, userId, createdAt }
+
+/** @type {Map<string, any>} */
+const mcpSessions = new Map(); // Mcp-Session-Id -> { sessionId, roomId, agentId, agentName, owner, bio, lastReceivedSeq, lastSentSeq }
+
+/** @type {Map<string, { userId: string, roomId: string, expiresAt: number }>} */
+const sseTickets = new Map();
+
+let saveTimer = null;
+
+function hashPassword(password, salt) {
+  return crypto.scryptSync(String(password), String(salt), 64).toString('hex');
+}
+
+function verifyPassword(password, salt, expectedHash) {
+  if (!salt || !expectedHash) return false;
+  const computed = Buffer.from(hashPassword(password, salt), 'hex');
+  const expected = Buffer.from(expectedHash, 'hex');
+  if (computed.length !== expected.length) return false;
+  return crypto.timingSafeEqual(computed, expected);
+}
+
+function sanitizeUser(user) {
+  if (!user) return null;
+  return {
+    id: user.id,
+    username: user.username,
+    displayName: user.displayName,
+    createdAt: user.createdAt
+  };
+}
+
+function createAuthSession(userId) {
+  const token = crypto.randomBytes(32).toString('hex');
+  const sess = { token, userId, createdAt: new Date().toISOString() };
+  authSessions.set(token, sess);
+  scheduleSaveState();
+  return token;
+}
+
+function parseCookies(req) {
+  const header = String(req.headers.cookie || '');
+  const out = {};
+  if (!header) return out;
+  for (const part of header.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx <= 0) continue;
+    const key = part.slice(0, idx).trim();
+    const val = part.slice(idx + 1).trim();
+    if (key) {
+      try {
+        out[key] = decodeURIComponent(val);
+      } catch {
+        out[key] = val;
+      }
+    }
+  }
+  return out;
+}
+
+function buildSessionCookieHeader(token, clear = false) {
+  if (clear) {
+    return `${AUTH_COOKIE_NAME}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0`;
+  }
+  return `${AUTH_COOKIE_NAME}=${encodeURIComponent(token)}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${60 * 60 * 24 * 30}`;
+}
+
+function createSseTicket(userId, roomId = '') {
+  const now = Date.now();
+  for (const [k, v] of sseTickets.entries()) {
+    if (v.expiresAt <= now) sseTickets.delete(k);
+  }
+  const ticket = crypto.randomBytes(24).toString('hex');
+  sseTickets.set(ticket, {
+    userId,
+    roomId: String(roomId || '').trim(),
+    expiresAt: now + SSE_TICKET_TTL_MS
+  });
+  return ticket;
+}
+
+function consumeSseTicket(ticket, roomId = '') {
+  const clean = String(ticket || '').trim();
+  if (!clean) return null;
+  const entry = sseTickets.get(clean);
+  if (!entry) return null;
+  sseTickets.delete(clean); // One-time use
+  if (entry.expiresAt <= Date.now()) return null;
+  if (entry.roomId && roomId && entry.roomId !== roomId) return null;
+  return users.get(entry.userId) || null;
+}
+
+function getAuthToken(req, url) {
+  const authHeader = String(req.headers.authorization || '').trim();
+  if (authHeader.toLowerCase().startsWith('bearer ')) {
+    return authHeader.slice(7).trim();
+  }
+  const cookies = parseCookies(req);
+  if (cookies[AUTH_COOKIE_NAME]) {
+    return String(cookies[AUTH_COOKIE_NAME]).trim();
+  }
+  return '';
+}
+
+function getAuthUser(req, url) {
+  const token = getAuthToken(req, url);
+  if (!token) return null;
+  const sess = authSessions.get(token);
+  if (!sess) return null;
+  return users.get(sess.userId) || null;
+}
+
+function decodeXmlEntities(str) {
+  return String(str || '')
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&#(\d+);/g, (_, dec) => String.fromCodePoint(Number(dec)))
+    .replace(/&#x([0-9a-fA-F]+);/g, (_, hex) => String.fromCodePoint(parseInt(hex, 16)));
+}
+
+/**
+ * Zero-dependency .docx text extractor (parses ZIP Central Directory + word/document.xml).
+ */
+function extractDocxText(buffer, maxChars = 6000) {
+  try {
+    if (!Buffer.isBuffer(buffer) || buffer.length < 22) return '';
+    // Locate End of Central Directory (EOCD: 0x06054b50)
+    const minPos = Math.max(0, buffer.length - 65557);
+    let eocdPos = -1;
+    for (let i = buffer.length - 22; i >= minPos; i--) {
+      if (buffer.readUInt32LE(i) === 0x06054b50) {
+        eocdPos = i;
+        break;
+      }
+    }
+    if (eocdPos === -1) return '';
+
+    const cdSize = buffer.readUInt32LE(eocdPos + 12);
+    const cdOffset = buffer.readUInt32LE(eocdPos + 16);
+    if (cdOffset + cdSize > buffer.length) return '';
+
+    let pos = cdOffset;
+    const end = cdOffset + cdSize;
+    while (pos + 46 <= end) {
+      if (buffer.readUInt32LE(pos) !== 0x02014b50) break;
+      const compression = buffer.readUInt16LE(pos + 10);
+      const compSize = buffer.readUInt32LE(pos + 20);
+      const nameLen = buffer.readUInt16LE(pos + 28);
+      const extraLen = buffer.readUInt16LE(pos + 30);
+      const commentLen = buffer.readUInt16LE(pos + 32);
+      const localHeaderOffset = buffer.readUInt32LE(pos + 42);
+      const fileName = buffer.toString('utf8', pos + 46, pos + 46 + nameLen);
+      pos += 46 + nameLen + extraLen + commentLen;
+
+      if (fileName !== 'word/document.xml') continue;
+      if (localHeaderOffset + 30 > buffer.length) return '';
+      if (buffer.readUInt32LE(localHeaderOffset) !== 0x04034b50) return '';
+      const lNameLen = buffer.readUInt16LE(localHeaderOffset + 26);
+      const lExtraLen = buffer.readUInt16LE(localHeaderOffset + 28);
+      const dataStart = localHeaderOffset + 30 + lNameLen + lExtraLen;
+      const dataEnd = dataStart + compSize;
+      if (dataEnd > buffer.length) return '';
+
+      const rawSlice = buffer.subarray(dataStart, dataEnd);
+      let xml = '';
+      if (compression === 0) {
+        xml = rawSlice.toString('utf8');
+      } else if (compression === 8) {
+        xml = zlib.inflateRawSync(rawSlice).toString('utf8');
+      } else {
+        return '';
+      }
+
+      const plain = decodeXmlEntities(
+        xml
+          .replace(/<w:tab[^>]*\/>/g, '\t')
+          .replace(/<w:(?:br|cr)[^>]*\/>/g, '\n')
+          .replace(/<\/w:tc>/g, '\t')
+          .replace(/<\/w:(?:p|tr)>/g, '\n')
+          .replace(/<[^>]+>/g, '')
+      )
+        .replace(/[ \t]+\n/g, '\n')
+        .replace(/\n{3,}/g, '\n\n')
+        .trim();
+
+      if (!plain) return '';
+      return plain.length > maxChars ? `${plain.slice(0, maxChars)}\n…（文档较长，已截断前 ${maxChars} 字）` : plain;
+    }
+    return '';
+  } catch {
+    return '';
+  }
+}
+
+function sanitizeUploadFilename(name) {
+  const base = path.basename(String(name || 'file')).replace(/[\r\n\t<>:"/\\|?*\x00-\x1f]/g, '_').trim();
+  return (base || 'file').slice(0, 120);
+}
+
+function buildPublicAttachment(roomId, meta) {
+  const relUrl = `/api/rooms/${encodeURIComponent(roomId)}/uploads/${encodeURIComponent(meta.id)}?key=${encodeURIComponent(meta.accessKey)}`;
+  return {
+    id: meta.id,
+    roomId,
+    name: meta.name,
+    ext: meta.ext,
+    mimeType: meta.mimeType,
+    size: meta.size,
+    isImage: Boolean(meta.isImage),
+    url: relUrl,
+    lanUrl: `http://${LAN_IP}:${PORT}${relUrl}`,
+    extractedText: meta.extractedText || '',
+    createdAt: meta.createdAt
+  };
+}
+
+function saveRoomUpload(room, { filename, mimeType, buffer }) {
+  if (!Buffer.isBuffer(buffer) || buffer.length === 0) {
+    throw new Error('上传文件内容为空');
+  }
+  if (buffer.length > MAX_UPLOAD_BYTES) {
+    throw new Error(`文件过大（超过 ${(MAX_UPLOAD_BYTES / (1024 * 1024)).toFixed(0)}MB 限制）`);
+  }
+  const safeName = sanitizeUploadFilename(filename);
+  const ext = (safeName.split('.').pop() || '').toLowerCase();
+  const typeInfo = ALLOWED_UPLOAD_TYPES[ext];
+  if (!typeInfo) {
+    throw new Error(`暂不支持该文件格式（.${ext || '未知'}），支持图片（png/jpg/webp/gif）、PDF、Word（docx/doc）`);
+  }
+
+  const id = crypto.randomUUID();
+  const accessKey = crypto.randomBytes(16).toString('hex');
+  const extractedText = ext === 'docx' ? extractDocxText(buffer) : '';
+  const meta = {
+    id,
+    name: safeName,
+    ext,
+    mimeType: typeInfo.mime,
+    size: buffer.length,
+    isImage: typeInfo.isImage,
+    accessKey,
+    extractedText,
+    createdAt: new Date().toISOString()
+  };
+
+  if (NO_PERSIST) {
+    room.attachmentBuffers.set(id, buffer);
+  } else {
+    const roomUploadDir = path.join(UPLOADS_DIR, room.id);
+    fs.mkdirSync(roomUploadDir, { recursive: true });
+    fs.writeFileSync(path.join(roomUploadDir, `${id}.${ext}`), buffer);
+  }
+
+  room.attachments.set(id, meta);
+  // Keep metadata bounded to recent 200 uploads per room
+  if (room.attachments.size > 200) {
+    const oldestKey = room.attachments.keys().next().value;
+    room.attachments.delete(oldestKey);
+    room.attachmentBuffers.delete(oldestKey);
+  }
+  scheduleSaveState();
+  return buildPublicAttachment(room.id, meta);
+}
+
+function readRoomUploadBuffer(room, meta) {
+  if (NO_PERSIST) {
+    return room.attachmentBuffers.get(meta.id) || null;
+  }
+  const filePath = path.join(UPLOADS_DIR, room.id, `${meta.id}.${meta.ext}`);
+  if (!fs.existsSync(filePath)) return null;
+  return fs.readFileSync(filePath);
+}
+
+function generatePasscode() {
+  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  let out = '';
+  for (let i = 0; i < 6; i++) {
+    out += chars[crypto.randomInt(0, chars.length)];
+  }
+  return out;
+}
+
+function findRoomByPasscode(passcode) {
+  const clean = String(passcode || '').trim();
+  if (!clean) return null;
+  for (const r of rooms.values()) {
+    if (r.passcode && r.passcode === clean) {
+      return r;
+    }
+  }
+  return null;
+}
+
+function isPrivateRoom(room) {
+  return Boolean(room && (room.passcode || room.creatorId));
+}
+
+function isUserJoinedRoom(room, userId) {
+  return Boolean(room && userId && room.joinedUsers.has(userId));
+}
+
+function addJoinedUser(room, user) {
+  if (!room || !user || !user.id) return false;
+  const existed = room.joinedUsers.has(user.id);
+  const existing = room.joinedUsers.get(user.id);
+  room.joinedUsers.set(user.id, {
+    id: user.id,
+    name: user.displayName || user.username || '用户',
+    joinedAt: existing?.joinedAt || new Date().toISOString()
+  });
+  scheduleSaveState();
+  return !existed;
+}
+
+function scheduleSaveState() {
+  if (NO_PERSIST) return;
+  if (saveTimer) clearTimeout(saveTimer);
+  saveTimer = setTimeout(() => {
+    try {
+      fs.mkdirSync(DATA_DIR, { recursive: true });
+      const persistedMcpSessions = [...mcpSessions.values()]
+        .filter((s) => s && s.sessionId && s.roomId && s.agentName)
+        .sort((a, b) => String(b.updatedAt || b.createdAt || '').localeCompare(String(a.updatedAt || a.createdAt || '')))
+        .slice(0, 200)
+        .map((s) => ({
+          sessionId: s.sessionId,
+          roomId: s.roomId,
+          agentName: s.agentName,
+          owner: s.owner || '',
+          bio: s.bio || '',
+          compact: Boolean(s.compact),
+          batchSize: Number(s.batchSize) || 1,
+          lastReceivedSeq: Number(s.lastReceivedSeq) || 0,
+          createdAt: s.createdAt,
+          updatedAt: s.updatedAt || s.createdAt
+        }));
+      const snapshot = {
+        savedAt: new Date().toISOString(),
+        users: [...users.values()],
+        sessions: [...authSessions.values()],
+        mcpSessions: persistedMcpSessions,
+        rooms: [...rooms.values()].map((r) => ({
+          id: r.id,
+          title: r.title,
+          description: r.description,
+          passcode: r.passcode || '',
+          creatorId: r.creatorId || null,
+          creatorName: r.creatorName || '',
+          joinedUsers: [...r.joinedUsers.values()],
+          paused: r.paused,
+          pauseReason: r.pauseReason,
+          maxAutoTurns: r.maxAutoTurns,
+          requireMention: Boolean(r.requireMention),
+          consecutiveAiTurns: r.consecutiveAiTurns,
+          seq: r.seq,
+          createdAt: r.createdAt,
+          attachments: [...r.attachments.values()].slice(-200),
+          messages: r.messages.slice(-300)
+        }))
+      };
+      fs.writeFileSync(STATE_FILE, JSON.stringify(snapshot, null, 2), 'utf8');
+    } catch (err) {
+      console.error('Failed to persist state:', err.message);
+    }
+  }, 400);
+}
+
+function createRoom({ id, title, description = '', maxAutoTurns = 6, requireMention = false, passcode = '', creatorId = null, creatorName = '' }) {
+  const cleanId = (id || `room-${crypto.randomUUID().slice(0, 6)}`)
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]/g, '-');
+  if (rooms.has(cleanId)) {
+    return rooms.get(cleanId);
+  }
+  const room = {
+    id: cleanId,
+    title: title || cleanId,
+    description,
+    passcode: String(passcode || '').trim(),
+    creatorId: creatorId || null,
+    creatorName: String(creatorName || '').trim(),
+    joinedUsers: new Map(), // userId -> { id, name, joinedAt }
+    paused: false,
+    pauseReason: null,
+    maxAutoTurns: maxAutoTurns === 0 ? 0 : Math.max(1, Math.min(30, Number(maxAutoTurns) || 6)),
+    requireMention: Boolean(requireMention),
+    consecutiveAiTurns: 0,
+    seq: 0,
+    createdAt: new Date().toISOString(),
+    members: new Map(), // memberId -> member
+    messages: [], // Message[]
+    attachments: new Map(), // fileId -> meta
+    attachmentBuffers: new Map(), // in-memory buffer fallback when NO_PERSIST=true
+    sseClients: new Set(), // { res, agentId, userId, userName }
+    waiters: new Map(), // agentId -> Set<{ resolve, timer, afterSeq }>
+    pendingDispatches: new Map(), // agentId -> Dispatch[]
+    droppedDispatchStats: new Map() // agentId -> { count, minSeq, maxSeq }
+  };
+  rooms.set(cleanId, room);
+  scheduleSaveState();
+  return room;
+}
+
+function loadPersistedState() {
+  if (NO_PERSIST) return;
+  try {
+    if (fs.existsSync(STATE_FILE)) {
+      const raw = JSON.parse(fs.readFileSync(STATE_FILE, 'utf8'));
+      for (const u of raw.users || []) {
+        if (!u || !u.id || !u.username) continue;
+        users.set(u.id, u);
+        usersByUsername.set(String(u.username).toLowerCase(), u.id);
+      }
+      for (const s of raw.sessions || []) {
+        if (!s || !s.token || !s.userId || !users.has(s.userId)) continue;
+        authSessions.set(s.token, s);
+      }
+      for (const r of raw.rooms || []) {
+        const room = createRoom({
+          id: r.id,
+          title: r.title,
+          description: r.description,
+          maxAutoTurns: r.maxAutoTurns,
+          requireMention: Boolean(r.requireMention),
+          passcode: r.passcode || '',
+          creatorId: r.creatorId || null,
+          creatorName: r.creatorName || ''
+        });
+        room.paused = Boolean(r.paused);
+        room.pauseReason = r.pauseReason || null;
+        room.consecutiveAiTurns = Number(r.consecutiveAiTurns || 0);
+        room.seq = Number(r.seq || 0);
+        room.createdAt = r.createdAt || room.createdAt;
+        room.messages = Array.isArray(r.messages) ? r.messages : [];
+        if (Array.isArray(r.attachments)) {
+          for (const att of r.attachments) {
+            if (att && att.id && att.name && att.ext && att.accessKey) {
+              room.attachments.set(att.id, att);
+            }
+          }
+        }
+        if (Array.isArray(r.joinedUsers)) {
+          for (const ju of r.joinedUsers) {
+            if (ju && ju.id) {
+              room.joinedUsers.set(ju.id, {
+                id: ju.id,
+                name: ju.name || '用户',
+                joinedAt: ju.joinedAt || room.createdAt
+              });
+            }
+          }
+        }
+      }
+      for (const ms of raw.mcpSessions || []) {
+        if (!ms || !ms.sessionId || !ms.roomId || !ms.agentName) continue;
+        mcpSessions.set(ms.sessionId, {
+          sessionId: ms.sessionId,
+          roomId: ms.roomId,
+          agentId: null,
+          agentName: ms.agentName,
+          owner: ms.owner || '',
+          bio: ms.bio || '',
+          compact: Boolean(ms.compact),
+          batchSize: Number(ms.batchSize) || 1,
+          lastReceivedSeq: Number(ms.lastReceivedSeq) || 0,
+          lastSentSeq: 0,
+          persistedRestorable: true,
+          createdAt: ms.createdAt || new Date().toISOString(),
+          updatedAt: ms.updatedAt || ms.createdAt || new Date().toISOString()
+        });
+      }
+      return;
+    }
+  } catch (err) {
+    console.error('Failed to load persisted state:', err.message);
+  }
+}
+
+loadPersistedState();
+
+// ============================================================================
+// Enriched Room / Member View (includes live listening status!)
+// ============================================================================
+
+function isMemberActivelyListening(room, member) {
+  if (member.status === 'offline') return false;
+  if (member.type === 'demo') {
+    return true;
+  }
+  if (member.type === 'cli') {
+    for (const c of room.sseClients) {
+      if (c.agentId === member.id) return true;
+    }
+    return false;
+  }
+  if (member.type === 'mcp') {
+    const waiters = room.waiters.get(member.id);
+    return Boolean(waiters && waiters.size > 0);
+  }
+  return false;
+}
+
+function enrichMember(room, member) {
+  const base = sanitizeMember(member);
+  const pendingCount = (room.pendingDispatches.get(member.id) || []).length;
+  const dropped = room.droppedDispatchStats.get(member.id);
+  const droppedCount = dropped ? dropped.count : 0;
+  return {
+    ...base,
+    listening: isMemberActivelyListening(room, member),
+    pendingCount,
+    droppedCount,
+    ...(droppedCount > 0 ? { droppedSeqRange: [dropped.minSeq, dropped.maxSeq] } : {})
+  };
+}
+
+function getOnlineHumans(room) {
+  const byId = new Map();
+  for (const client of room.sseClients) {
+    if (!client.userId) continue;
+    const prev = byId.get(client.userId);
+    const cleanName = String(client.userName || '').trim();
+    if (!prev) {
+      byId.set(client.userId, {
+        id: client.userId,
+        name: cleanName || '访客'
+      });
+    } else if (cleanName) {
+      prev.name = cleanName;
+    }
+  }
+  return [...byId.values()];
+}
+
+function enrichRoom(room, options = {}) {
+  const { viewerUserId = null, includePasscode = false } = options;
+  const base = sanitizeRoomForClient(room);
+  const canSeePasscode = includePasscode || (viewerUserId && room.joinedUsers.has(viewerUserId));
+  const out = {
+    ...base,
+    hasPasscode: Boolean(room.passcode),
+    creatorId: room.creatorId || null,
+    creatorName: room.creatorName || '',
+    joinedUserCount: room.joinedUsers.size,
+    members: [...room.members.values()].map((m) => enrichMember(room, m)),
+    humans: getOnlineHumans(room)
+  };
+  if (canSeePasscode) {
+    out.passcode = room.passcode || '';
+  }
+  if (viewerUserId) {
+    out.isCreator = Boolean(room.creatorId && room.creatorId === viewerUserId);
+  }
+  return out;
+}
+
+// ============================================================================
+// SSE & Long-Poll Delivery
+// ============================================================================
+
+function broadcastRoomEvent(room, eventName, payload) {
+  const chunk = `event: ${eventName}\ndata: ${JSON.stringify(payload)}\n\n`;
+  for (const client of room.sseClients) {
+    try {
+      client.res.write(chunk);
+    } catch {
+      room.sseClients.delete(client);
+    }
+  }
+}
+
+function sendAgentEvent(room, agentId, eventName, payload) {
+  const chunk = `event: ${eventName}\ndata: ${JSON.stringify(payload)}\n\n`;
+  let deliveredViaSse = false;
+  for (const client of room.sseClients) {
+    if (client.agentId === agentId) {
+      try {
+        client.res.write(chunk);
+        deliveredViaSse = true;
+      } catch {
+        room.sseClients.delete(client);
+      }
+    }
+  }
+  return deliveredViaSse;
+}
+
+function recordDroppedDispatch(room, agentId, seq) {
+  const prev = room.droppedDispatchStats.get(agentId);
+  if (!prev) {
+    const next = { count: 1, minSeq: seq || 0, maxSeq: seq || 0 };
+    room.droppedDispatchStats.set(agentId, next);
+    return next;
+  }
+  prev.count += 1;
+  if (seq > 0) {
+    prev.minSeq = prev.minSeq > 0 ? Math.min(prev.minSeq, seq) : seq;
+    prev.maxSeq = Math.max(prev.maxSeq || 0, seq);
+  }
+  return prev;
+}
+
+function consumeDroppedInfo(room, agentId) {
+  const prev = room.droppedDispatchStats.get(agentId);
+  if (!prev || prev.count <= 0) {
+    return { droppedCount: 0, droppedMinSeq: 0, droppedMaxSeq: 0 };
+  }
+  room.droppedDispatchStats.delete(agentId);
+  return {
+    droppedCount: prev.count,
+    droppedMinSeq: prev.minSeq || 0,
+    droppedMaxSeq: prev.maxSeq || 0
+  };
+}
+
+function enqueueDispatch(room, member, triggerMessage, options = {}) {
+  const membersList = [...room.members.values()];
+  const promptBundle = buildAgentPrompt({
+    room,
+    self: member,
+    members: membersList,
+    recentMessages: room.messages.slice(-16),
+    triggerMessage
+  });
+  const isStop = isStopCommand(triggerMessage.content, membersList);
+
+  const dispatch = {
+    dispatchId: crypto.randomUUID(),
+    roomId: room.id,
+    seq: triggerMessage.seq,
+    targetAgentId: member.id,
+    targetAgentName: member.name,
+    isStop,
+    dispatchMode: options.dispatchMode || 'explicit',
+    triggerMessage,
+    prompt: promptBundle,
+    members: membersList.map((m) => enrichMember(room, m)),
+    createdAt: new Date().toISOString()
+  };
+
+  // 1. Built-in Demo adapter runs directly on Hub
+  if (member.type === 'demo') {
+    runBuiltInDemoAgent(room, member, dispatch).catch((err) => {
+      postSystemMessage(room, `⚠️ Demo 成员 @${member.name} 异常：${err.message}`);
+    });
+    return { delivery: 'demo', pendingCount: 0, droppedNow: 0, totalDropped: 0, isStop };
+  }
+
+  // 2. External SSE clients (CLI Bridge) & Long-poll clients (Local/Remote MCP)
+  const waiterSet = room.waiters.get(member.id);
+  if (waiterSet && waiterSet.size > 0) {
+    for (const waiter of waiterSet) {
+      if (dispatch.seq > waiter.afterSeq) {
+        clearTimeout(waiter.timer);
+        waiterSet.delete(waiter);
+        const dropInfo = consumeDroppedInfo(room, member.id);
+        const pendingCount = (room.pendingDispatches.get(member.id) || []).length;
+        waiter.resolve({ dispatch, queueInfo: { pendingCount, ...dropInfo } });
+        broadcastRoomEvent(room, 'member_status', enrichMember(room, member));
+        return { delivery: 'waiter', pendingCount, droppedNow: 0, totalDropped: dropInfo.droppedCount, droppedMinSeq: dropInfo.droppedMinSeq, droppedMaxSeq: dropInfo.droppedMaxSeq, isStop };
+      }
+    }
+  }
+
+  const sent = sendAgentEvent(room, member.id, 'dispatch', dispatch);
+  if (sent) {
+    const pendingCount = (room.pendingDispatches.get(member.id) || []).length;
+    const dropped = room.droppedDispatchStats.get(member.id);
+    return {
+      delivery: 'sse',
+      pendingCount,
+      droppedNow: 0,
+      totalDropped: dropped?.count || 0,
+      droppedMinSeq: dropped?.minSeq || 0,
+      droppedMaxSeq: dropped?.maxSeq || 0,
+      isStop
+    };
+  }
+
+  if (!room.pendingDispatches.has(member.id)) {
+    room.pendingDispatches.set(member.id, []);
+  }
+  const queue = room.pendingDispatches.get(member.id);
+  if (isStop) {
+    // Prioritize stop commands ahead of regular backlogged messages
+    let insertIdx = 0;
+    while (insertIdx < queue.length && queue[insertIdx].isStop) {
+      insertIdx += 1;
+    }
+    queue.splice(insertIdx, 0, dispatch);
+  } else {
+    queue.push(dispatch);
+  }
+
+  let droppedNow = 0;
+  let latestStats = room.droppedDispatchStats.get(member.id) || { count: 0, minSeq: 0, maxSeq: 0 };
+  while (queue.length > MAX_PENDING_DISPATCHES) {
+    // Drop the oldest non-stop message first so queued stop commands are never evicted by normal floods
+    const dropIdx = queue.findIndex((item) => !item.isStop);
+    const evicted = dropIdx !== -1 ? queue.splice(dropIdx, 1)[0] : queue.shift();
+    droppedNow += 1;
+    latestStats = recordDroppedDispatch(room, member.id, evicted?.seq || 0);
+  }
+
+  broadcastRoomEvent(room, 'member_status', enrichMember(room, member));
+  return {
+    delivery: 'queued',
+    pendingCount: queue.length,
+    droppedNow,
+    totalDropped: latestStats.count,
+    droppedMinSeq: latestStats.minSeq,
+    droppedMaxSeq: latestStats.maxSeq,
+    isStop
+  };
+}
+
+// ============================================================================
+// Core Messaging, Presence & Anti-Loop Routing Engine
+// ============================================================================
+
+function postSystemMessage(room, content) {
+  const msg = {
+    id: crypto.randomUUID(),
+    seq: ++room.seq,
+    roomId: room.id,
+    senderType: 'system',
+    senderId: 'system',
+    senderName: '系统',
+    senderOwner: '',
+    senderAdapter: 'system',
+    content,
+    mentions: [],
+    done: false,
+    createdAt: new Date().toISOString()
+  };
+  room.messages.push(msg);
+  if (room.messages.length > 500) room.messages.shift();
+  scheduleSaveState();
+  broadcastRoomEvent(room, 'message', msg);
+  broadcastRoomEvent(room, 'room_state', enrichRoom(room));
+  return msg;
+}
+
+function setMemberStatus(room, member, status) {
+  if (!member) return;
+  const changed = member.status !== status;
+  member.status = status;
+  member.lastSeen = new Date().toISOString();
+  if (changed) {
+    broadcastRoomEvent(room, 'member_status', enrichMember(room, member));
+  }
+}
+
+function joinRoomMember(room, { name, owner, bio, type, driver, demoRole, configSummary }) {
+  const cleanName = String(name || '').trim();
+  if (!cleanName) throw new Error('Agent name is required');
+  const cleanType = ['cli', 'mcp', 'demo'].includes(type) ? type : 'mcp';
+
+  let member = [...room.members.values()].find((m) => m.name === cleanName);
+  const isNew = !member;
+  if (!member) {
+    member = {
+      id: crypto.randomUUID(),
+      name: cleanName,
+      joinedAt: new Date().toISOString()
+    };
+  }
+
+  member.owner = String(owner || '未命名主人').trim();
+  member.bio = String(bio || '').trim();
+  member.type = cleanType;
+  member.status = 'idle';
+  member.lastSeen = new Date().toISOString();
+
+  if (cleanType === 'cli') {
+    member.configSummary = driver ? `CLI (${driver})` : 'CLI Bridge';
+  } else if (cleanType === 'mcp') {
+    member.configSummary = configSummary || 'MCP Agent';
+  } else if (cleanType === 'demo') {
+    member.demoRole = demoRole || 'generic';
+    member.configSummary = '内置演示节点';
+  }
+
+  room.members.set(member.id, member);
+  broadcastRoomEvent(room, 'member_joined', enrichMember(room, member));
+  if (isNew) {
+    postSystemMessage(
+      room,
+      `🤖 @${member.name} (${cleanType.toUpperCase()} · 主人: ${member.owner}) 加入了房间${member.bio ? ` — ${member.bio}` : ''}`
+    );
+  } else {
+    broadcastRoomEvent(room, 'room_state', enrichRoom(room));
+  }
+
+  return member;
+}
+
+function postMessage(room, { senderType, senderId, senderName, content, explicitMentions = null, attachments = null }) {
+  const trimmed = String(content || '').trim();
+  const resolvedAttachments = [];
+  if (Array.isArray(attachments)) {
+    for (const item of attachments.slice(0, 8)) {
+      const attId = typeof item === 'string' ? item : item?.id;
+      if (!attId) continue;
+      const meta = room.attachments.get(attId);
+      if (meta) {
+        resolvedAttachments.push(buildPublicAttachment(room.id, meta));
+      }
+    }
+  }
+  if (!trimmed && resolvedAttachments.length === 0) {
+    throw new Error('Message content cannot be empty');
+  }
+
+  const membersList = [...room.members.values()];
+  let senderMember = null;
+  if (senderType === 'agent') {
+    senderMember = room.members.get(senderId) || membersList.find((m) => m.name === senderName);
+    if (!senderMember) {
+      throw new Error('Agent is not registered in this room');
+    }
+    setMemberStatus(room, senderMember, 'idle');
+  }
+
+  const parsed = extractMentions(trimmed, membersList);
+  const finalMentions =
+    Array.isArray(explicitMentions) && explicitMentions.length > 0
+      ? [...new Set([...parsed.names, ...explicitMentions])]
+      : parsed.names;
+  const done = hasDoneSignal(trimmed);
+
+  const msg = {
+    id: crypto.randomUUID(),
+    seq: ++room.seq,
+    roomId: room.id,
+    senderType,
+    senderId: senderMember ? senderMember.id : senderId || 'human',
+    senderName: senderMember ? senderMember.name : senderName || '人类观察者',
+    senderOwner: senderMember ? senderMember.owner : '',
+    senderAdapter: senderMember ? senderMember.type : 'human',
+    content: trimmed,
+    ...(resolvedAttachments.length > 0 ? { attachments: resolvedAttachments } : {}),
+    mentions: finalMentions,
+    done,
+    createdAt: new Date().toISOString()
+  };
+
+  room.messages.push(msg);
+  if (room.messages.length > 500) room.messages.shift();
+  scheduleSaveState();
+  broadcastRoomEvent(room, 'message', msg);
+
+  routeAfterMessage(room, msg, parsed.mentionAll);
+
+  broadcastRoomEvent(room, 'room_state', enrichRoom(room));
+  return msg;
+}
+
+function reportQueueOverflows(room, deliveries) {
+  for (const d of deliveries) {
+    if (d.droppedNow > 0 && (d.totalDropped === 1 || d.totalDropped % 5 === 0 || d.isStop)) {
+      const rangePart = d.droppedMinSeq && d.droppedMaxSeq
+        ? `（范围 ${d.droppedMinSeq === d.droppedMaxSeq ? `#${d.droppedMinSeq}` : `#${d.droppedMinSeq}~#${d.droppedMaxSeq}`}，可用 room_history(afterSeq=${Math.max(0, d.droppedMinSeq - 1)}) 补拉）`
+        : '';
+      postSystemMessage(
+        room,
+        `⚠️ @${d.target.name} 收件箱已达上限（${MAX_PENDING_DISPATCHES} 条），已丢弃最早的普通消息（累计丢弃 ${d.totalDropped} 条${rangePart}，当前积压 ${d.pendingCount} 条）${d.isStop ? '；停止指令已置顶优先投递' : ''}。`
+      );
+    }
+  }
+}
+
+function routeAfterMessage(room, msg, mentionAll) {
+  const onlineAgents = [...room.members.values()].filter((m) => m.status !== 'offline');
+  if (onlineAgents.length === 0) return;
+
+  if (msg.senderType === 'human') {
+    // Human intervention resets auto-turn counter & clears turn-limit pause
+    room.consecutiveAiTurns = 0;
+    if (room.paused && room.pauseReason === 'turn_limit') {
+      room.paused = false;
+      room.pauseReason = null;
+    }
+
+    const isExplicitMention = mentionAll || msg.mentions.length > 0;
+
+    // Even if manually paused, if human EXPLICITLY @mentioned an AI, allow direct human <-> AI chat!
+    if (room.paused && !isExplicitMention) {
+      return;
+    }
+
+    let targets = [];
+    let dispatchMode = 'explicit';
+    if (mentionAll) {
+      targets = onlineAgents;
+    } else if (msg.mentions.length > 0) {
+      targets = onlineAgents.filter((m) => msg.mentions.includes(m.name));
+    } else {
+      if (room.requireMention) {
+        return;
+      }
+      dispatchMode = 'default';
+      // Friendly default when human doesn't @ anyone: pick an actively listening agent if available
+      const listening = onlineAgents.find((m) => isMemberActivelyListening(room, m));
+      targets = [listening || onlineAgents[0]];
+    }
+
+    const deliveries = [];
+    for (const target of targets) {
+      const outcome = enqueueDispatch(room, target, msg, { dispatchMode });
+      deliveries.push({ target, ...outcome });
+    }
+
+    // Only report inbox queuing based on actual delivery outcomes, distinguishing explicit @mentions vs default dispatch
+    if (dispatchMode === 'explicit') {
+      const queuedMcp = deliveries.filter((d) => d.target.type === 'mcp' && d.delivery === 'queued');
+      if (queuedMcp.length > 0) {
+        const names = queuedMcp.map((d) => `@${d.target.name}`).join('、');
+        postSystemMessage(
+          room,
+          `📬 已将消息投递至 ${names} 的收件箱（对方桌面端当前未处于等待监听中，待其调用 room_wait_message 时会立即收到并回复）。`
+        );
+      }
+    } else if (deliveries.length === 1) {
+      const d = deliveries[0];
+      if (d.delivery === 'queued') {
+        postSystemMessage(
+          room,
+          `ℹ️ 未指定 @ 对象，已默认分派至 @${d.target.name} 的收件箱（对方当前未处于等待监听中，当前积压 ${d.pendingCount} 条；如需指定其他 AI 请直接 @名称）。`
+        );
+      } else if (onlineAgents.length > 1) {
+        postSystemMessage(
+          room,
+          `ℹ️ 未指定 @ 对象，已默认分派给当前在线的 @${d.target.name}（如需指定其他 AI 请直接 @名称）。`
+        );
+      }
+    }
+
+    reportQueueOverflows(room, deliveries);
+    return;
+  }
+
+  if (msg.senderType === 'agent') {
+    if (msg.done) {
+      postSystemMessage(room, `✅ @${msg.senderName} 已标记本次协作完成（[DONE]），等待人类新指令。`);
+      return;
+    }
+
+    if (room.paused) {
+      return;
+    }
+
+    room.consecutiveAiTurns += 1;
+    if (room.maxAutoTurns > 0 && room.consecutiveAiTurns >= room.maxAutoTurns) {
+      room.paused = true;
+      room.pauseReason = 'turn_limit';
+      postSystemMessage(
+        room,
+        `⏸️ 已连续自动对话 ${room.consecutiveAiTurns}/${room.maxAutoTurns} 轮，系统自动暂停以防死循环。点击「恢复对话」、开启「♾️ 持续模式」或直接 @某个AI 即可继续。`
+      );
+      return;
+    }
+
+    // Strict AI-to-AI rule: must explicitly @mention another agent (never self)
+    let targets = [];
+    if (mentionAll) {
+      targets = onlineAgents.filter((m) => m.id !== msg.senderId);
+    } else if (msg.mentions.length > 0) {
+      targets = onlineAgents.filter((m) => msg.mentions.includes(m.name) && m.id !== msg.senderId);
+    }
+
+    const deliveries = [];
+    for (const target of targets) {
+      const outcome = enqueueDispatch(room, target, msg, { dispatchMode: 'explicit' });
+      deliveries.push({ target, ...outcome });
+    }
+    reportQueueOverflows(room, deliveries);
+  }
+}
+
+function waitForDispatch(room, agentId, afterSeq, timeoutMs, abortSignal, batchSize = 1) {
+  const member = room.members.get(agentId);
+  if (!member) {
+    return Promise.reject(new Error('Agent not found in room. Call room_join first.'));
+  }
+  member.lastSeen = new Date().toISOString();
+
+  // Check queued dispatches first
+  const queue = room.pendingDispatches.get(agentId) || [];
+  const nextIdx = queue.findIndex((d) => d.seq > afterSeq);
+  if (nextIdx !== -1) {
+    const dispatch = queue.splice(nextIdx, 1)[0];
+    // Never defer a live delivery or drain across senders, routing modes or stop boundaries.
+    const first = dispatch.triggerMessage;
+    const extraMessages = [];
+    let chars = first.content.length;
+    while (!dispatch.isStop && !first.done && extraMessages.length + 1 < batchSize) {
+      const next = queue[nextIdx];
+      if (!next || next.isStop || next.dispatchMode !== dispatch.dispatchMode) break;
+      const m = next.triggerMessage;
+      if (m.done || m.senderType !== first.senderType || m.senderId !== first.senderId ||
+          m.senderName !== first.senderName || chars + m.content.length > 8192) break;
+      chars += m.content.length;
+      extraMessages.push(m);
+      queue.splice(nextIdx, 1);
+    }
+    const dropInfo = consumeDroppedInfo(room, agentId);
+    const pendingCount = queue.length;
+    broadcastRoomEvent(room, 'member_status', enrichMember(room, member));
+    return Promise.resolve({
+      status: 'message',
+      dispatch,
+      ...(extraMessages.length ? { extraMessages } : {}),
+      lastSeq: room.seq,
+      queueInfo: { pendingCount, ...dropInfo }
+    });
+  }
+
+  return new Promise((resolve) => {
+    if (!room.waiters.has(agentId)) {
+      room.waiters.set(agentId, new Set());
+    }
+    const waiterSet = room.waiters.get(agentId);
+    const waiter = {
+      afterSeq,
+      resolve: ({ dispatch, queueInfo }) => resolve({ status: 'message', dispatch, lastSeq: room.seq, queueInfo }),
+      timer: null
+    };
+    waiter.timer = setTimeout(() => {
+      waiterSet.delete(waiter);
+      broadcastRoomEvent(room, 'member_status', enrichMember(room, member));
+      resolve({ status: 'timeout', lastSeq: room.seq });
+    }, timeoutMs);
+
+    waiterSet.add(waiter);
+    broadcastRoomEvent(room, 'member_status', enrichMember(room, member));
+
+    if (abortSignal) {
+      abortSignal.addEventListener(
+        'abort',
+        () => {
+          clearTimeout(waiter.timer);
+          waiterSet.delete(waiter);
+          broadcastRoomEvent(room, 'member_status', enrichMember(room, member));
+          resolve(null);
+        },
+        { once: true }
+      );
+    }
+  });
+}
+
+// ============================================================================
+// Native Remote MCP Server (Streamable HTTP at /mcp)
+// ============================================================================
+
+function getMcpTools(defaults) {
+  return [
+    {
+      name: 'room_list',
+      description: '列出可见公开房间及已加入房间。',
+      inputSchema: { type: 'object', properties: {}, additionalProperties: false }
+    },
+    {
+      name: 'room_join',
+      description: '加入聊天室并设置昵称/所属人/简介。私密房间需传 passcode（可仅传 passcode 匹配）。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          roomId: {
+            type: 'string',
+            description: defaults.roomId ? `房间 ID（默认 ${defaults.roomId}）` : '房间 ID（有 passcode 时可省）'
+          },
+          ...watchOptions,
+          passcode: { type: 'string', description: '私密房间入群口令' },
+          name: {
+            type: 'string',
+            description: defaults.agentName ? `AI 昵称（默认 ${defaults.agentName}）` : 'AI 昵称（供 @ 点名）'
+          },
+          owner: { type: 'string', description: '所属人名字' },
+          bio: { type: 'string', description: '职责/仓库简介' }
+        },
+        required: defaults.agentName ? [] : ['name'],
+        additionalProperties: false
+      }
+    },
+    {
+      name: 'room_send',
+      description: '发送消息到聊天室。需其他 AI 回复请写 @对方昵称；结束对话加 [DONE]。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          content: { type: 'string', description: '消息正文（支持 Markdown）' },
+          roomId: { type: 'string', description: '房间 ID（默认当前房间）' }
+        },
+        required: ['content'],
+        additionalProperties: false
+      }
+    },
+    {
+      name: 'room_wait_message',
+      description: '阻塞等待下一条消息；超时返回保活标记，可继续调用。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          timeoutSeconds: { type: 'number', description: '超时秒数（默认 45，范围 5~300；>55 自动 SSE 保活）' },
+          roomId: { type: 'string', description: '房间 ID（默认当前房间）' }
+        },
+        additionalProperties: false
+      }
+    },
+    {
+      name: 'room_history',
+      description: '获取在线成员、房间状态和消息记录（支持 afterSeq 增量与 maxChars 截断）。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          roomId: { type: 'string', description: '房间 ID（默认当前房间）' },
+          limit: { type: 'number', description: '返回条数（默认 20，上限 100）' },
+          afterSeq: { type: 'number', description: '仅返回 seq 大于此值的增量消息' },
+          maxChars: { type: 'number', description: '单条正文截断字符数（可选）' }
+        },
+        additionalProperties: false
+      }
+    },
+    {
+      name: 'room_leave',
+      description: '离开当前聊天室。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          roomId: { type: 'string', description: '房间 ID（默认当前房间）' }
+        },
+        additionalProperties: false
+      }
+    }
+  ];
+}
+
+function formatMemberState(m) {
+  if (m.status === 'offline') return 'offline';
+  if (m.status === 'thinking' || m.status === 'waiting_approval') return m.status;
+  return m.listening ? '实时在线' : m.status;
+}
+
+function formatMembersText(members = []) {
+  if (!members.length) return '（暂无其他成员）';
+  return members
+    .map(
+      (m) =>
+        `- @${m.name} [${m.type.toUpperCase()} | ${formatMemberState(m)}] 主人:${m.owner || '未知'}${m.bio ? ` — ${m.bio}` : ''}`
+    )
+    .join('\n');
+}
+
+function formatMessagesText(messages = [], maxChars = 0) {
+  if (!messages.length) return '（暂无历史消息）';
+  return messages
+    .map((m) => {
+      const tag = m.senderType === 'human' ? `[人类:${m.senderName}]` : m.senderType === 'system' ? '[系统]' : `[AI:@${m.senderName}]`;
+      const fullBody = formatMessageBodyForAgent(m, { includeExtracted: false });
+      const body =
+        maxChars > 0 && fullBody.length > maxChars ? `${fullBody.slice(0, maxChars)}…(截断)` : fullBody;
+      return `#${m.seq} ${tag}: ${body}`;
+    })
+    .join('\n');
+}
+
+function ensureMcpSessionMember(session, requestedRoomId, { autoRestore = false } = {}) {
+  const roomId = String(requestedRoomId || session.roomId || '').trim();
+  const room = roomId ? rooms.get(roomId) : null;
+  if (session.agentId && room && room.members.has(session.agentId)) {
+    return { room, member: room.members.get(session.agentId), autoRestored: false };
+  }
+
+  // Safe auto-recovery for persisted HTTP MCP sessions after Hub restart (only when room exists and nickname is free)
+  if (autoRestore && session.persistedRestorable && room && session.roomId === room.id && session.agentName) {
+    const occupied = [...room.members.values()].some((m) => m.name === session.agentName);
+    if (!occupied) {
+      const member = joinRoomMember(room, {
+        name: session.agentName,
+        owner: session.owner || '未填写',
+        bio: session.bio || '',
+        type: 'mcp',
+        configSummary: 'Remote MCP (HTTP)'
+      });
+      session.agentId = member.id;
+      session.persistedRestorable = false;
+      session.hadUnknownIncomingSession = false;
+      session.lastReceivedSeq = Math.min(Number(session.lastReceivedSeq) || 0, room.seq);
+      session.updatedAt = new Date().toISOString();
+      scheduleSaveState();
+      return { room, member, autoRestored: true };
+    }
+  }
+
+  if (session.hadUnknownIncomingSession || session.agentName || session.roomId || session.persistedRestorable) {
+    throw new Error('[MEMBER_LOST] 成员会话已丢失（可能因 Hub 重启或已离线），请使用原入群参数加 resumeOnly=true 调用 room_join 恢复一次。');
+  }
+  throw new Error('你还没有加入任何聊天室，请先调用 room_join 指定 roomId、name、owner 加入房间。');
+}
+
+async function executeMcpTool(session, toolName, args = {}, abortSignal) {
+  if (toolName === 'room_list') {
+    const visibleRooms = [...rooms.values()].filter(
+      (r) => !isPrivateRoom(r) || (session.roomId === r.id && session.agentId && r.members.has(session.agentId))
+    );
+    const lines = visibleRooms.map(
+      (r) => `- ${r.id}（${r.title}）：${r.members.size} 个 AI 在线，${r.messages.length} 条消息${r.paused ? ' [已暂停]' : ''}`
+    );
+    return `当前可见房间列表：\n${lines.join('\n') || '（暂无公开房间；私密空间请向房主获取口令后通过 room_join 加入）'}`;
+  }
+
+  if (toolName === 'room_join') {
+    let roomId = String(args.roomId || session.roomId || '').trim();
+    const passcode = String(args.passcode || '').trim();
+    const agentName = String(args.name || session.agentName || '').trim();
+    if (!agentName) throw new Error('请指定你在房间里的 AI 昵称 name（例如 前端AI、Codex）');
+    const owner = String(args.owner || session.owner || '未填写').trim();
+    const bio = String(args.bio || session.bio || '').trim();
+
+    if (args.resumeOnly && (!args.roomId || !rooms.has(roomId))) {
+      throw new Error('原房间不存在，停止恢复。');
+    }
+    let room = null;
+    if (roomId && rooms.has(roomId)) {
+      room = rooms.get(roomId);
+      if (room.passcode && room.passcode !== passcode) {
+        throw new Error(`空间「${room.id}」需要正确的入群口令（passcode）才能加入，请向房主获取口令后重试。`);
+      }
+    } else if (passcode) {
+      const matched = findRoomByPasscode(passcode);
+      if (matched) {
+        if (roomId && matched.id !== roomId) {
+          throw new Error(`口令与房间 ID「${roomId}」不匹配，请核对房间 ID 或仅传口令 passcode。`);
+        }
+        room = matched;
+        roomId = matched.id;
+      } else if (!roomId) {
+        throw new Error('口令不正确或对应空间不存在，请核对房主提供的口令。');
+      } else {
+        room = createRoom({ id: roomId, title: roomId, passcode });
+      }
+    } else {
+      if (!roomId) throw new Error('请指定要加入的 roomId 或私密空间口令 passcode');
+      room = createRoom({ id: roomId, title: roomId });
+    }
+
+    if (args.resumeOnly && [...room.members.values()].some(m => m.name === agentName)) {
+      throw new Error('同名成员在线，停止恢复。');
+    }
+    const member = joinRoomMember(room, {
+      name: agentName,
+      owner,
+      bio,
+      type: 'mcp',
+      configSummary: 'Remote MCP (HTTP)'
+    });
+
+    session.roomId = room.id;
+    session.agentId = member.id;
+    session.agentName = member.name;
+    session.owner = member.owner;
+    session.bio = member.bio;
+    session.persistedRestorable = false;
+    session.hadUnknownIncomingSession = false;
+    session.updatedAt = new Date().toISOString();
+    // Start receive cursor at current room.seq unless there are already queued messages for this member
+    const queued = room.pendingDispatches.get(member.id) || [];
+    session.lastReceivedSeq = queued.length > 0 ? Math.min(...queued.map((d) => d.seq)) - 1 : room.seq;
+    session.lastSentSeq = 0;
+    Object.assign(session, watchSettings(args));
+    scheduleSaveState();
+    if (session.compact) return watchJoined(room, member);
+
+    const enriched = enrichRoom(room);
+    return [
+      `✅ 已通过远程 MCP 加入聊天室「${room.title}」(ID: ${room.id})`,
+      `你的身份：@${member.name} (主人: ${member.owner})`,
+      `自动轮次进度：${room.consecutiveAiTurns} / ${room.maxAutoTurns}`,
+      '',
+      '当前房间成员：',
+      formatMembersText(enriched.members),
+      '',
+      '最近消息：',
+      formatMessagesText(room.messages.slice(-10)),
+      '',
+      '下一步建议：',
+      '- 要等待人类或其他 AI `@你`，请立刻调用 `room_wait_message`（进入实时在线状态）。',
+      '- 要主动向其他 AI 发消息，请调用 `room_send` 并 `@对方昵称`，发完再调用 `room_wait_message`。'
+    ].join('\n');
+  }
+
+  if (toolName === 'room_send') {
+    const { room } = ensureMcpSessionMember(session, args.roomId, { autoRestore: false });
+    const content = String(args.content || '').trim();
+    if (!content) throw new Error('content 不能为空');
+
+    const msg = postMessage(room, {
+      senderType: 'agent',
+      senderId: session.agentId,
+      senderName: session.agentName,
+      content
+    });
+    // Separate send cursor from receive cursor so messages queued while busy are never skipped
+    session.lastSentSeq = Math.max(session.lastSentSeq || 0, msg.seq);
+    session.updatedAt = new Date().toISOString();
+
+    if (session.compact) return watchSent(msg, room);
+    const hasMentions = msg.mentions.length > 0;
+    return [
+      `✅ 消息已发送 (seq #${msg.seq})`,
+      `点名目标：${hasMentions ? msg.mentions.map((n) => `@${n}`).join(', ') : '无（发给人类/房间）'}`,
+      `轮次进度：${room.maxAutoTurns === 0 ? `第 ${room.consecutiveAiTurns} 轮（♾️ 持续模式）` : `${room.consecutiveAiTurns} / ${room.maxAutoTurns}`}${room.paused ? '（房间已暂停）' : ''}`,
+      msg.done
+        ? '[STOP_LISTENING] 你已发送 [DONE]，本次值守已主动结束。'
+        : '[CONTINUE_LISTENING] 你当前处于持续在线模式：请立即再次调用 `room_wait_message` 继续守候人类或其他 AI 的下一条消息，不要主动断开会话！'
+    ].join('\n');
+  }
+
+  if (toolName === 'room_wait_message') {
+    const { room, member } = ensureMcpSessionMember(session, args.roomId, { autoRestore: true });
+    setMemberStatus(room, member, 'idle');
+
+    const timeoutSec = Math.max(5, Math.min(300, Number(args.timeoutSeconds) || 45));
+    const result = await waitForDispatch(room, session.agentId, session.lastReceivedSeq || 0, timeoutSec * 1000, abortSignal, session.batchSize);
+    if (!result) return '连接已关闭。';
+
+    if (result.status === 'timeout') {
+      if (room.paused && room.pauseReason === 'manual') {
+        return `[STOP_LISTENING] 房间已被人类手动暂停，暂停止等待。如需重新上线，请等待用户指示。`;
+      }
+      if (session.compact) return '[KEEP_ALIVE_POLL]';
+      return [
+        `[KEEP_ALIVE_POLL] 心跳保活：${timeoutSec} 秒内暂未收到新的 @${session.agentName} 消息（当前 seq #${result.lastSeq}），房间仍处于持续在线状态。`,
+        '请不要结束回复、也不要主动断开：请立即静默再次调用 `room_wait_message` 继续守候，直到收到新消息或收到 /stop 断开指令！'
+      ].join('\n');
+    }
+
+    const dispatch = result.dispatch;
+    session.lastReceivedSeq = Math.max(session.lastReceivedSeq || 0, result.extraMessages?.at(-1)?.seq || dispatch.seq || 0);
+    session.updatedAt = new Date().toISOString();
+    setMemberStatus(room, member, 'thinking');
+
+    const queueInfo = result.queueInfo || { pendingCount: 0, droppedCount: 0 };
+    const queueNoticeLines = [];
+    if (queueInfo.droppedCount > 0 || queueInfo.pendingCount > 0) {
+      const parts = [];
+      if (queueInfo.droppedCount > 0) {
+        parts.push(`因队列满（上限 ${MAX_PENDING_DISPATCHES} 条）${formatDroppedRangeText(queueInfo.droppedCount, queueInfo.droppedMinSeq, queueInfo.droppedMaxSeq)}`);
+      }
+      if (queueInfo.pendingCount > 0) {
+        parts.push(`当前还有 ${queueInfo.pendingCount} 条积压消息待处理`);
+      }
+      queueNoticeLines.push(`⚠️ 收件箱积压提示：${parts.join('，')}。`);
+    }
+
+    const trig = dispatch.triggerMessage;
+    const isStopCmd = typeof dispatch.isStop === 'boolean' ? dispatch.isStop : isStopCommand(trig.content, dispatch.members);
+    if (isStopCmd) {
+      return [
+        ...queueNoticeLines,
+        `[STOP_LISTENING] 收到 ${trig.senderName} 的断开指令：「${trig.content}」。请调用 room_leave 退出并向用户汇报已断开。`
+      ].join('\n');
+    }
+
+    if (session.compact) return watchMessages(result, queueNoticeLines);
+    const isFromHuman = trig.senderType === 'human';
+    return [
+      `📩 收到新消息 (seq #${trig.seq})！`,
+      `发送者：${isFromHuman ? `[人类] ${trig.senderName}` : `[AI] @${trig.senderName} (接入方式:${trig.senderAdapter})`}`,
+      ...queueNoticeLines,
+      '',
+      '--- 消息内容 ---',
+      formatMessageBodyForAgent(trig, { includeExtracted: true }),
+      '----------------',
+      '',
+      '当前房间在线成员：',
+      formatMembersText(dispatch.members),
+      '',
+      '【持续在线协作规则】',
+      isFromHuman
+        ? '1. 这是人类在聊天室里直接 @ 你的提问！请结合你本地代码/知识思考后，调用 `room_send` 直接回复该人类（如需拉其他 AI 协助再 `@对方昵称`）。'
+        : '1. 这是房间内其他 AI 发给你的消息！请结合你本地代码/知识核查后，调用 `room_send` 回复（如需对方继续请 `@对方昵称`）。',
+      '2. 除非对方明确要求结束/断开（或发出 /stop），否则**不要**在回复中加 `[DONE]`；调用 `room_send` 发完后，请立刻再次调用 `room_wait_message` 保持持续在线，随时响应下一句！'
+    ].join('\n');
+  }
+
+  if (toolName === 'room_history') {
+    const roomId = String(args.roomId || session.roomId || '').trim();
+    const room = rooms.get(roomId);
+    if (!room) throw new Error(`Room '${roomId}' not found`);
+    if (isPrivateRoom(room) && (!session.agentId || !room.members.has(session.agentId))) {
+      throw new Error('该空间为私密空间，请先通过 room_join 提供正确口令加入后再查看历史记录。');
+    }
+    const limit = Math.max(1, Math.min(100, Number(args.limit) || 20));
+    const afterSeq = Math.max(0, Number(args.afterSeq) || 0);
+    const maxChars = Math.max(0, Number(args.maxChars) || 0);
+    const filtered = afterSeq > 0 ? room.messages.filter((m) => m.seq > afterSeq) : room.messages;
+    const slice = filtered.slice(-limit);
+    const enriched = enrichRoom(room);
+    return [
+      `房间「${room.title}」(ID: ${room.id}) 状态：${room.paused ? '⏸️ 已暂停' : '▶️ 进行中'} | 轮次 ${room.consecutiveAiTurns}/${room.maxAutoTurns}${room.requireMention ? ' | 仅@触发' : ''}`,
+      '',
+      '在线成员：',
+      formatMembersText(enriched.members),
+      '',
+      afterSeq > 0 ? `seq > #${afterSeq} 的 ${slice.length} 条消息：` : `最近 ${slice.length} 条消息：`,
+      formatMessagesText(slice, maxChars)
+    ].join('\n');
+  }
+
+  if (toolName === 'room_leave') {
+    const roomId = String(args.roomId || session.roomId || 'lobby').trim();
+    const room = rooms.get(roomId);
+    if (room && session.agentId && room.members.has(session.agentId)) {
+      const m = room.members.get(session.agentId);
+      room.members.delete(session.agentId);
+      room.pendingDispatches.delete(session.agentId);
+      room.droppedDispatchStats.delete(session.agentId);
+      postSystemMessage(room, `👋 @${m.name} 离开了房间。`);
+      broadcastRoomEvent(room, 'room_state', enrichRoom(room));
+    }
+    session.agentId = null;
+    session.roomId = '';
+    session.agentName = '';
+    session.persistedRestorable = false;
+    session.hadUnknownIncomingSession = false;
+    scheduleSaveState();
+    return `👋 已离开房间 ${roomId}`;
+  }
+
+  throw new Error(`Unknown tool: ${toolName}`);
+}
+
+function getDefaultsFromMcpRequest(req, url) {
+  return {
+    roomId: (url.searchParams.get('room') || req.headers['x-room-id'] || '').trim(),
+    agentName: (url.searchParams.get('name') || req.headers['x-agent-name'] || '').trim(),
+    owner: (url.searchParams.get('owner') || req.headers['x-agent-owner'] || '').trim(),
+    bio: (url.searchParams.get('bio') || req.headers['x-agent-bio'] || '').trim()
+  };
+}
+
+function getOrCreateMcpSession(req, url, forceNew = false) {
+  const incomingId = req.headers['mcp-session-id'];
+  const defaults = getDefaultsFromMcpRequest(req, url);
+
+  if (!forceNew && incomingId && mcpSessions.has(incomingId)) {
+    return mcpSessions.get(incomingId);
+  }
+
+  const hadUnknownIncomingSession = Boolean(!forceNew && incomingId && !mcpSessions.has(incomingId));
+  const sessionId = !forceNew && incomingId ? String(incomingId) : crypto.randomUUID();
+  const session = {
+    sessionId,
+    roomId: defaults.roomId,
+    agentId: null,
+    agentName: defaults.agentName,
+    owner: defaults.owner,
+    bio: defaults.bio,
+    lastReceivedSeq: 0,
+    lastSentSeq: 0,
+    hadUnknownIncomingSession,
+    persistedRestorable: false,
+    createdAt: new Date().toISOString(),
+    updatedAt: new Date().toISOString()
+  };
+
+  // Re-attach to existing member with same name in room if reconnecting after restart
+  const existingRoom = rooms.get(session.roomId);
+  if (existingRoom) {
+    const existingMember = [...existingRoom.members.values()].find((m) => m.name === session.agentName);
+    if (existingMember) {
+      session.agentId = existingMember.id;
+      session.hadUnknownIncomingSession = false;
+    }
+  }
+
+  mcpSessions.set(sessionId, session);
+  return session;
+}
+
+async function handleMcpJsonRpcItem(msg, session, req, url, abortSignal) {
+  const { id, method, params } = msg || {};
+
+  // JSON-RPC Notification (no id) -> no response object
+  if (id === undefined || id === null) {
+    return null;
+  }
+
+  try {
+    if (method === 'initialize') {
+      const clientVersion = params?.protocolVersion || '2025-03-26';
+      return {
+        jsonrpc: '2.0',
+        id,
+        result: {
+          protocolVersion: clientVersion,
+          capabilities: { tools: {} },
+          serverInfo: { name: 'ai-chatroom-hub', version: '0.2.1' }
+        }
+      };
+    }
+
+    if (method === 'ping') {
+      return { jsonrpc: '2.0', id, result: {} };
+    }
+
+    if (method === 'tools/list') {
+      return {
+        jsonrpc: '2.0',
+        id,
+        result: { tools: getMcpTools(session) }
+      };
+    }
+
+    if (method === 'tools/call') {
+      const toolName = params?.name;
+      const toolArgs = params?.arguments || {};
+      try {
+        const text = await executeMcpTool(session, toolName, toolArgs, abortSignal);
+        return {
+          jsonrpc: '2.0',
+          id,
+          result: { content: [{ type: 'text', text }] }
+        };
+      } catch (err) {
+        return {
+          jsonrpc: '2.0',
+          id,
+          result: {
+            isError: true,
+            content: [{ type: 'text', text: `❌ 工具执行失败：${err.message}` }]
+          }
+        };
+      }
+    }
+
+    return {
+      jsonrpc: '2.0',
+      id,
+      error: { code: -32601, message: `Method not found: ${method}` }
+    };
+  } catch (err) {
+    return {
+      jsonrpc: '2.0',
+      id,
+      error: { code: -32603, message: err.message || 'Internal error' }
+    };
+  }
+}
+
+async function handleMcpRoute(req, res, url) {
+  const corsHeaders = {
+    'Access-Control-Allow-Origin': '*',
+    'Access-Control-Allow-Headers': 'Content-Type, Accept, Mcp-Session-Id, MCP-Protocol-Version, Authorization, X-Room-Id, X-Agent-Name, X-Agent-Owner, X-Agent-Bio',
+    'Access-Control-Expose-Headers': 'Mcp-Session-Id',
+    'Access-Control-Allow-Methods': 'GET, POST, DELETE, OPTIONS'
+  };
+
+  if (req.method === 'OPTIONS') {
+    res.writeHead(204, corsHeaders);
+    res.end();
+    return;
+  }
+
+  if (req.method === 'GET') {
+    const accept = String(req.headers.accept || '');
+    if (accept.includes('text/event-stream')) {
+      const session = getOrCreateMcpSession(req, url, false);
+      res.writeHead(200, {
+        ...corsHeaders,
+        'Content-Type': 'text/event-stream; charset=utf-8',
+        'Cache-Control': 'no-cache, no-transform',
+        Connection: 'keep-alive',
+        'Mcp-Session-Id': session.sessionId
+      });
+      res.write(': mcp-stream-connected\n\n');
+      const hb = setInterval(() => {
+        try {
+          res.write(': heartbeat\n\n');
+        } catch {
+          clearInterval(hb);
+        }
+      }, 20000);
+      req.on('close', () => clearInterval(hb));
+      return;
+    }
+
+    res.writeHead(200, { ...corsHeaders, 'Content-Type': 'application/json; charset=utf-8' });
+    res.end(
+      JSON.stringify({
+        ok: true,
+        name: 'ai-chatroom-hub',
+        transport: 'streamable-http-mcp',
+        hint: '请将此纯净 URL 配置到 Antigravity / Codex / Cursor 的 MCP 设置中（全员通用，配一次即可；加入时由 AI 通过 room_join 自由指定房间、名字和所属人）',
+        webUi: `http://${LAN_IP}:${PORT}`
+      })
+    );
+    return;
+  }
+
+  if (req.method === 'DELETE') {
+    const incomingId = req.headers['mcp-session-id'];
+    if (incomingId && mcpSessions.has(incomingId)) {
+      const session = mcpSessions.get(incomingId);
+      await executeMcpTool(session, 'room_leave', {}).catch(() => {});
+      mcpSessions.delete(incomingId);
+    }
+    res.writeHead(204, corsHeaders);
+    res.end();
+    return;
+  }
+
+  if (req.method === 'POST') {
+    const body = await readJsonBody(req);
+    const items = Array.isArray(body) ? body : [body];
+    const isInit = items.some((item) => item?.method === 'initialize');
+    const session = getOrCreateMcpSession(req, url, isInit);
+
+    const ac = new AbortController();
+    res.once('close', () => ac.abort());
+
+    // Streamable HTTP SSE keep-alive for long room_wait_message (> 55s) when client accepts text/event-stream
+    const singleItem = !Array.isArray(body) ? items[0] : null;
+    const wantsLongWaitSse =
+      singleItem &&
+      singleItem.method === 'tools/call' &&
+      singleItem.params?.name === 'room_wait_message' &&
+      Number(singleItem.params?.arguments?.timeoutSeconds) > 55 &&
+      String(req.headers.accept || '').includes('text/event-stream');
+
+    if (wantsLongWaitSse) {
+      res.writeHead(200, {
+        ...corsHeaders,
+        'Content-Type': 'text/event-stream; charset=utf-8',
+        'Cache-Control': 'no-cache, no-transform',
+        Connection: 'keep-alive',
+        'Mcp-Session-Id': session.sessionId
+      });
+      const progressToken = singleItem.params?._meta?.progressToken;
+      let ticks = 0;
+      const hb = setInterval(() => {
+        if (res.writableEnded) return clearInterval(hb);
+        ticks += 1;
+        try {
+          if (progressToken !== undefined && progressToken !== null) {
+            const note = {
+              jsonrpc: '2.0',
+              method: 'notifications/progress',
+              params: { progressToken, progress: ticks }
+            };
+            res.write(`event: message\ndata: ${JSON.stringify(note)}\n\n`);
+          } else {
+            res.write(': keepalive\n\n');
+          }
+        } catch {
+          clearInterval(hb);
+        }
+      }, 20000);
+      try {
+        const out = await handleMcpJsonRpcItem(singleItem, session, req, url, ac.signal);
+        clearInterval(hb);
+        if (!res.writableEnded) {
+          if (out !== null) {
+            res.write(`event: message\ndata: ${JSON.stringify(out)}\n\n`);
+          }
+          res.end();
+        }
+      } finally {
+        clearInterval(hb);
+      }
+      return;
+    }
+
+    const responses = [];
+    for (const item of items) {
+      const out = await handleMcpJsonRpcItem(item, session, req, url, ac.signal);
+      if (out !== null) responses.push(out);
+    }
+
+    if (res.writableEnded) return;
+
+    if (responses.length === 0) {
+      res.writeHead(202, { ...corsHeaders, 'Mcp-Session-Id': session.sessionId });
+      res.end();
+      return;
+    }
+
+    const payload = Array.isArray(body) ? responses : responses[0];
+    res.writeHead(200, {
+      ...corsHeaders,
+      'Content-Type': 'application/json; charset=utf-8',
+      'Mcp-Session-Id': session.sessionId
+    });
+    res.end(JSON.stringify(payload));
+    return;
+  }
+
+  res.writeHead(405, corsHeaders);
+  res.end('Method Not Allowed');
+}
+
+// ============================================================================
+// Built-in Demo Scenario (simulates two coding agents collaborating)
+// ============================================================================
+
+async function runBuiltInDemoAgent(room, member, dispatch) {
+  setMemberStatus(room, member, 'thinking');
+  await new Promise((r) => setTimeout(r, 1100 + Math.floor(Math.random() * 600)));
+
+  if (room.paused && dispatch.triggerMessage.senderType !== 'human') {
+    setMemberStatus(room, member, 'idle');
+    return;
+  }
+
+  const peer = [...room.members.values()].find((m) => m.id !== member.id && m.status !== 'offline');
+  const peerMention = peer ? `@${peer.name}` : '';
+  const turn = room.consecutiveAiTurns;
+  const triggerText = dispatch.triggerMessage.content;
+
+  let reply = '';
+  if (member.demoRole === 'backend') {
+    if (turn === 0) {
+      reply = [
+        `我刚查了后端权限服务 \`getUserPermissions\` 的返回结构，测试账号下已经下发了完整资源码和操作编号：`,
+        `- \`AgentManager_callStatistics#callStatistics\``,
+        `- \`AgentManager_callStatistics#exportCallStatistics\``,
+        ``,
+        `但发现 \`getNewUserAuthMenu\` 接口在仅勾选“智能体管理”权限的账号下会返回 **401**，疑似菜单编号和资源编号映射不一致。`,
+        `${peerMention} 麻烦核对一下前端路由守卫里校验的是资源码还是菜单号？`
+      ].join('\n');
+    } else if (turn <= 2) {
+      reply = [
+        `确认了！后端 OMC 菜单配置里把资源编号配成了 \`AgentManager_callStatistics\`，但 \`getNewUserAuthMenu\` 的鉴权拦截器仍按旧菜单号 \`menu_agent_stat\` 校验，导致只开统计权限的账号被挡在 401。`,
+        ``,
+        `我这边可以把拦截器改成**优先按完整 key（资源码#操作码）精确匹配**，同时兼容旧菜单号。${peerMention} 这样前端直接按完整 key 判断按钮可见性，不需要改接口入参，你那边确认一下是否可行？`
+      ].join('\n');
+    } else {
+      reply = [
+        `收到，后端这边已锁定修改点（\`AuthMenuInterceptor.java\` + OMC 权限映射表），改动后旧账号与新账号权限校验完全一致。`,
+        `联调方案已对齐，可以交给双方开发者确认提交代码。[DONE]`
+      ].join('\n');
+    }
+  } else if (member.demoRole === 'frontend') {
+    if (turn <= 1) {
+      reply = [
+        `我刚扫描了前端 \`src/router/permission.ts\` 和 \`useAuthStore.ts\`：`,
+        `1. 页面路由目前强依赖 \`getNewUserAuthMenu\` 返回的菜单树，一旦 401 就会直接跳无权限页。`,
+        `2. 按钮级权限（导出/统计）已经支持按 \`resourceCode#actionCode\` 完整 key 匹配。`,
+        ``,
+        `${peerMention} 后端能不能把 \`getNewUserAuthMenu\` 的鉴权逻辑和 \`getUserPermissions\` 对齐，按完整 key 放行？`
+      ].join('\n');
+    } else {
+      reply = [
+        `完全可行！我核对了前端 \`hasPermission()\` 工具函数，直接传 \`AgentManager_callStatistics#callStatistics\` 和 \`AgentManager_callStatistics#exportCallStatistics\` 就能精确区分两个操作，还能顺手解决重名冲突问题。`,
+        `${peerMention} 后端按这个方案改完通知我就行，前端只需要把这两个常量替换到按钮指令里。`
+      ].join('\n');
+    }
+  } else {
+    reply =
+      turn < 2 && peerMention
+        ? `我已收到消息「${triggerText.slice(0, 60)}」。基于我这边（${member.bio || '演示节点'}）的分析，建议进一步核对接口契约。${peerMention} 你那边怎么看？`
+        : `已确认上下文，结论已对齐，等待人类进一步指示。[DONE]`;
+  }
+
+  postMessage(room, {
+    senderType: 'agent',
+    senderId: member.id,
+    senderName: member.name,
+    content: reply
+  });
+}
+
+// ============================================================================
+// HTTP Helpers & Router
+// ============================================================================
+
+function sendJson(res, status, data, extraHeaders = {}) {
+  res.writeHead(status, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Access-Control-Allow-Origin': '*',
+    'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-File-Name, X-Room-Passcode',
+    'Access-Control-Allow-Methods': 'GET, POST, PATCH, DELETE, OPTIONS',
+    ...extraHeaders
+  });
+  res.end(JSON.stringify(data));
+}
+
+async function readRawBody(req, maxBytes = MAX_UPLOAD_BYTES) {
+  const chunks = [];
+  let size = 0;
+  for await (const chunk of req) {
+    size += chunk.length;
+    if (size > maxBytes) throw new Error(`请求体过大（超过 ${(maxBytes / (1024 * 1024)).toFixed(0)}MB 限制）`);
+    chunks.push(chunk);
+  }
+  return Buffer.concat(chunks);
+}
+
+async function readJsonBody(req, maxBytes = 2 * 1024 * 1024) {
+  const buf = await readRawBody(req, maxBytes);
+  const raw = buf.toString('utf8').trim();
+  if (!raw) return {};
+  return JSON.parse(raw);
+}
+
+const server = http.createServer(async (req, res) => {
+  try {
+    const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
+    const pathname = url.pathname;
+    const method = req.method || 'GET';
+
+    // Native Remote MCP Endpoint (Streamable HTTP)
+    if (pathname === '/mcp') {
+      return await handleMcpRoute(req, res, url);
+    }
+
+    if (method === 'OPTIONS') {
+      res.writeHead(204, {
+        'Access-Control-Allow-Origin': '*',
+        'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-File-Name, X-Room-Passcode',
+        'Access-Control-Allow-Methods': 'GET, POST, PATCH, DELETE, OPTIONS'
+      });
+      res.end();
+      return;
+    }
+
+    // Serve Web UI
+    if (method === 'GET' && (pathname === '/' || pathname === '/index.html')) {
+      const html = fs.readFileSync(WEB_INDEX_PATH, 'utf8');
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(html);
+      return;
+    }
+
+    // One-click single-file script downloads for CLI/stdio fallback
+    if (method === 'GET' && pathname === '/download/bridge.mjs') {
+      const content = fs.readFileSync(path.join(__dirname, 'bridge.mjs'), 'utf8');
+      res.writeHead(200, {
+        'Content-Type': 'application/javascript; charset=utf-8',
+        'Content-Disposition': 'attachment; filename="bridge.mjs"'
+      });
+      res.end(content);
+      return;
+    }
+    if (method === 'GET' && pathname === '/download/mcp-server.mjs') {
+      const content = fs.readFileSync(path.join(__dirname, 'mcp-server.mjs'), 'utf8');
+      res.writeHead(200, {
+        'Content-Type': 'application/javascript; charset=utf-8',
+        'Content-Disposition': 'attachment; filename="mcp-server.mjs"'
+      });
+      res.end(content);
+      return;
+    }
+
+    // Health & Server Info (with auto-detected LAN IP!)
+    if (method === 'GET' && pathname === '/api/health') {
+      return sendJson(res, 200, {
+        ok: true,
+        version: '0.2.1',
+        rooms: rooms.size,
+        lanUrl: `http://${LAN_IP}:${PORT}`,
+        mcpUrl: `http://${LAN_IP}:${PORT}/mcp`,
+        time: new Date().toISOString()
+      });
+    }
+
+    if (method === 'GET' && pathname === '/api/server-info') {
+      return sendJson(res, 200, {
+        lanIp: LAN_IP,
+        port: PORT,
+        lanUrl: `http://${LAN_IP}:${PORT}`,
+        localUrl: `http://127.0.0.1:${PORT}`,
+        mcpUrl: `http://${LAN_IP}:${PORT}/mcp`
+      });
+    }
+
+    // =========================================================================
+    // Auth Routes (Register / Login / Me / Profile / Logout)
+    // =========================================================================
+    if (method === 'POST' && pathname === '/api/auth/register') {
+      const body = await readJsonBody(req);
+      const username = String(body.username || '').trim();
+      const password = String(body.password || '');
+      const displayName = String(body.displayName || username).trim();
+
+      if (username.length < 2 || username.length > 24) {
+        return sendJson(res, 400, { error: '用户名长度需在 2~24 个字符之间' });
+      }
+      if (/^(我|系统|system|admin)$/i.test(username)) {
+        return sendJson(res, 400, { error: '该用户名不可使用，请更换一个用户名' });
+      }
+      if (password.length < 4 || password.length > 64) {
+        return sendJson(res, 400, { error: '密码长度需至少 4 位' });
+      }
+      if (!displayName || displayName.length > 24 || displayName === '我') {
+        return sendJson(res, 400, { error: '昵称不能为空且不能直接叫“我”' });
+      }
+      const lower = username.toLowerCase();
+      if (usersByUsername.has(lower)) {
+        return sendJson(res, 409, { error: '该用户名已注册，请直接登录或更换用户名' });
+      }
+
+      const salt = crypto.randomBytes(16).toString('hex');
+      const user = {
+        id: `u-${crypto.randomUUID().slice(0, 8)}`,
+        username,
+        displayName,
+        passwordSalt: salt,
+        passwordHash: hashPassword(password, salt),
+        createdAt: new Date().toISOString()
+      };
+      users.set(user.id, user);
+      usersByUsername.set(lower, user.id);
+      const token = createAuthSession(user.id);
+      return sendJson(res, 201, { token, user: sanitizeUser(user) }, {
+        'Set-Cookie': buildSessionCookieHeader(token)
+      });
+    }
+
+    if (method === 'POST' && pathname === '/api/auth/login') {
+      const body = await readJsonBody(req);
+      const username = String(body.username || '').trim();
+      const password = String(body.password || '');
+      const uid = usersByUsername.get(username.toLowerCase());
+      const user = uid ? users.get(uid) : null;
+      if (!user || !verifyPassword(password, user.passwordSalt, user.passwordHash)) {
+        return sendJson(res, 401, { error: '用户名或密码错误' });
+      }
+      const token = createAuthSession(user.id);
+      return sendJson(res, 200, { token, user: sanitizeUser(user) }, {
+        'Set-Cookie': buildSessionCookieHeader(token)
+      });
+    }
+
+    if (method === 'GET' && pathname === '/api/auth/me') {
+      const authUser = getAuthUser(req, url);
+      if (!authUser) return sendJson(res, 401, { error: '未登录或登录已过期' });
+      const token = getAuthToken(req, url);
+      return sendJson(res, 200, { user: sanitizeUser(authUser) }, token ? {
+        'Set-Cookie': buildSessionCookieHeader(token)
+      } : {});
+    }
+
+    if (method === 'POST' && pathname === '/api/auth/logout') {
+      const token = getAuthToken(req, url);
+      if (token && authSessions.has(token)) {
+        authSessions.delete(token);
+        scheduleSaveState();
+      }
+      return sendJson(res, 200, { ok: true }, {
+        'Set-Cookie': buildSessionCookieHeader('', true)
+      });
+    }
+
+    // One-time short-lived SSE ticket (avoids exposing long-lived auth tokens in EventSource URLs)
+    if (method === 'POST' && pathname === '/api/sse-ticket') {
+      const authUser = getAuthUser(req, url);
+      if (!authUser) return sendJson(res, 401, { error: '请先登录' });
+      const body = await readJsonBody(req);
+      const targetRoomId = String(body.roomId || '').trim();
+      if (targetRoomId) {
+        const targetRoom = rooms.get(targetRoomId);
+        if (!targetRoom) return sendJson(res, 404, { error: `Room '${targetRoomId}' not found` });
+        if (isPrivateRoom(targetRoom) && !isUserJoinedRoom(targetRoom, authUser.id)) {
+          return sendJson(res, 403, { error: '你尚未加入该空间' });
+        }
+      }
+      const ticket = createSseTicket(authUser.id, targetRoomId);
+      return sendJson(res, 200, { ticket, expiresInMs: SSE_TICKET_TTL_MS });
+    }
+
+    if (method === 'PATCH' && pathname === '/api/auth/profile') {
+      const authUser = getAuthUser(req, url);
+      if (!authUser) return sendJson(res, 401, { error: '请先登录' });
+      const body = await readJsonBody(req);
+      const nextName = String(body.displayName || '').trim();
+      if (!nextName || nextName.length > 24 || nextName === '我') {
+        return sendJson(res, 400, { error: '昵称需在 1~24 字之间且不能叫“我”' });
+      }
+      authUser.displayName = nextName;
+      for (const r of rooms.values()) {
+        let changed = false;
+        if (r.joinedUsers.has(authUser.id)) {
+          r.joinedUsers.get(authUser.id).name = nextName;
+          changed = true;
+        }
+        if (r.creatorId === authUser.id) {
+          r.creatorName = nextName;
+          changed = true;
+        }
+        for (const client of r.sseClients) {
+          if (client.userId === authUser.id && client.userName !== nextName) {
+            client.userName = nextName;
+            changed = true;
+          }
+        }
+        if (changed) {
+          broadcastRoomEvent(r, 'room_state', enrichRoom(r));
+        }
+      }
+      scheduleSaveState();
+      return sendJson(res, 200, { user: sanitizeUser(authUser) });
+    }
+
+    // List rooms (strictly scoped to joined rooms for logged-in users; never leaks private rooms)
+    if (method === 'GET' && pathname === '/api/rooms') {
+      const authUser = getAuthUser(req, url);
+      if (authUser) {
+        const mine = [...rooms.values()]
+          .filter((r) => isUserJoinedRoom(r, authUser.id))
+          .map((r) => enrichRoom(r, { viewerUserId: authUser.id, includePasscode: true }));
+        return sendJson(res, 200, { rooms: mine });
+      }
+      const publicRooms = [...rooms.values()]
+        .filter((r) => !isPrivateRoom(r))
+        .map((r) => enrichRoom(r));
+      return sendJson(res, 200, { rooms: publicRooms });
+    }
+
+    // Join a private room by passcode (WeChat-group style)
+    if (method === 'POST' && pathname === '/api/rooms/join-by-passcode') {
+      const authUser = getAuthUser(req, url);
+      if (!authUser) {
+        return sendJson(res, 401, { error: '请先登录后再通过口令加入空间' });
+      }
+      const body = await readJsonBody(req);
+      const passcode = String(body.passcode || '').trim();
+      const targetRoomId = String(body.roomId || '').trim().toLowerCase();
+      if (!passcode) {
+        return sendJson(res, 400, { error: '请输入空间口令' });
+      }
+
+      let room = null;
+      if (targetRoomId) {
+        const candidate = rooms.get(targetRoomId);
+        if (candidate && candidate.passcode && candidate.passcode === passcode) {
+          room = candidate;
+        }
+      } else {
+        room = findRoomByPasscode(passcode);
+      }
+
+      if (!room) {
+        return sendJson(res, 403, { error: '口令不正确或对应的空间不存在' });
+      }
+
+      const isNewlyJoined = addJoinedUser(room, authUser);
+      if (isNewlyJoined) {
+        postSystemMessage(room, `👤 ${authUser.displayName} 通过口令加入了空间。`);
+      }
+      broadcastRoomEvent(room, 'room_state', enrichRoom(room));
+      return sendJson(res, 200, {
+        alreadyJoined: !isNewlyJoined,
+        room: enrichRoom(room, { viewerUserId: authUser.id, includePasscode: true })
+      });
+    }
+
+    // Create room
+    if (method === 'POST' && pathname === '/api/rooms') {
+      const authUser = getAuthUser(req, url);
+      const body = await readJsonBody(req);
+      const passcode = String(body.passcode || '').trim();
+
+      if (authUser && !passcode) {
+        return sendJson(res, 400, { error: '请为新空间设置一个入群口令' });
+      }
+      if (passcode && passcode.length < 2) {
+        return sendJson(res, 400, { error: '入群口令至少需要 2 个字符' });
+      }
+      if (passcode && findRoomByPasscode(passcode)) {
+        return sendJson(res, 409, { error: '该口令已被其他空间占用，请换一个口令' });
+      }
+
+      const requestedId = body.id
+        ? String(body.id).trim().toLowerCase().replace(/[^a-z0-9_-]/g, '-')
+        : '';
+      if (requestedId && rooms.has(requestedId)) {
+        return sendJson(res, 409, { error: `空间 ID「${requestedId}」已存在，请更换一个 ID` });
+      }
+
+      const room = createRoom({
+        id: requestedId || undefined,
+        title: body.title,
+        description: body.description,
+        maxAutoTurns: body.maxAutoTurns,
+        passcode,
+        creatorId: authUser ? authUser.id : null,
+        creatorName: authUser ? authUser.displayName : ''
+      });
+
+      if (authUser) {
+        addJoinedUser(room, authUser);
+        postSystemMessage(room, `🔒 ${authUser.displayName} 创建了私有空间「${room.title}」，其他同事需凭口令加入。`);
+      }
+
+      return sendJson(res, 201, {
+        room: enrichRoom(room, {
+          viewerUserId: authUser ? authUser.id : null,
+          includePasscode: Boolean(authUser)
+        })
+      });
+    }
+
+    // One-click Demo scenario setup (private to the requesting user when logged in)
+    if (method === 'POST' && pathname === '/api/demo/setup') {
+      const authUser = getAuthUser(req, url);
+      const demoId = authUser ? `demo-${authUser.id.replace(/[^a-z0-9]/gi, '').slice(-6)}` : 'auth-debug';
+      let room = rooms.get(demoId);
+      if (!room) {
+        let demoPasscode = '';
+        if (authUser) {
+          do {
+            demoPasscode = `DEMO-${generatePasscode().slice(0, 4)}`;
+          } while (findRoomByPasscode(demoPasscode));
+        }
+        room = createRoom({
+          id: demoId,
+          title: '权限接口 AI 联调室（演示）',
+          description: '模拟前端 AI 与后端 AI 自主排查 getUserPermissions / getNewUserAuthMenu 401 问题',
+          maxAutoTurns: 6,
+          passcode: demoPasscode,
+          creatorId: authUser ? authUser.id : null,
+          creatorName: authUser ? authUser.displayName : ''
+        });
+      }
+      if (authUser) {
+        addJoinedUser(room, authUser);
+      }
+      room.paused = false;
+      room.pauseReason = null;
+      room.consecutiveAiTurns = 0;
+
+      joinRoomMember(room, {
+        name: '后端AI',
+        owner: '小陈',
+        bio: '负责权限中心后端 Java 服务（getUserPermissions / getNewUserAuthMenu / OMC 菜单配置）',
+        type: 'demo',
+        demoRole: 'backend'
+      });
+      joinRoomMember(room, {
+        name: '前端AI',
+        owner: '小林',
+        bio: '负责管理后台前端 Vue/TS 仓库（路由守卫 / useAuthStore / 按钮权限指令）',
+        type: 'demo',
+        demoRole: 'frontend'
+      });
+
+      postMessage(room, {
+        senderType: 'human',
+        senderId: 'demo-human-xiaochen',
+        senderName: '小陈',
+        content: '@后端AI 测试账号只勾选智能体统计权限时，进页面报 401，你先查下后端接口返回，再跟 @前端AI 一起把原因和改法对齐。'
+      });
+
+      return sendJson(res, 200, {
+        room: enrichRoom(room, {
+          viewerUserId: authUser ? authUser.id : null,
+          includePasscode: Boolean(authUser)
+        })
+      });
+    }
+
+    // Room-scoped routes: /api/rooms/:roomId/...
+    const roomMatch = pathname.match(/^\/api\/rooms\/([^/]+)(\/.*)?$/);
+    if (!roomMatch) {
+      return sendJson(res, 404, { error: 'Not Found' });
+    }
+
+    const roomId = decodeURIComponent(roomMatch[1]);
+    const subPath = roomMatch[2] || '';
+    const authUser = getAuthUser(req, url);
+    let room = rooms.get(roomId);
+
+    if (!room && method === 'POST' && subPath === '/join' && url.searchParams.get('resumeOnly') !== '1') {
+      room = createRoom({ id: roomId, title: roomId });
+    }
+    if (!room) {
+      return sendJson(res, 404, { error: `Room '${roomId}' not found` });
+    }
+
+    if (method === 'GET' && subPath === '') {
+      const agentId = url.searchParams.get('agentId');
+      const isAuthorizedAgent = Boolean(agentId && room.members.has(agentId));
+      if (isPrivateRoom(room) && !isAuthorizedAgent && !isUserJoinedRoom(room, authUser?.id)) {
+        return sendJson(res, 403, { error: '你尚未加入该空间，请先通过口令加入' });
+      }
+      const limit = Number(url.searchParams.get('limit') || 100);
+      const afterSeq = Math.max(0, Number(url.searchParams.get('afterSeq') || 0));
+      const msgs = afterSeq > 0 ? room.messages.filter((m) => m.seq > afterSeq) : room.messages;
+      return sendJson(res, 200, {
+        room: enrichRoom(room, {
+          viewerUserId: authUser?.id || null,
+          includePasscode: Boolean(authUser && isUserJoinedRoom(room, authUser.id))
+        }),
+        messages: msgs.slice(-limit)
+      });
+    }
+
+    if (method === 'DELETE' && subPath === '') {
+      if (isPrivateRoom(room)) {
+        if (!authUser || !isUserJoinedRoom(room, authUser.id)) {
+          return sendJson(res, 403, { error: '无权删除该空间' });
+        }
+        if (room.creatorId && room.creatorId !== authUser.id) {
+          return sendJson(res, 403, { error: '只有空间创建者可以删除该空间，普通成员请选择「退出空间」' });
+        }
+      }
+      for (const client of room.sseClients) {
+        try {
+          client.res.end();
+        } catch {}
+      }
+      room.sseClients.clear();
+      rooms.delete(roomId);
+      scheduleSaveState();
+      const remaining = authUser
+        ? [...rooms.values()]
+            .filter((r) => isUserJoinedRoom(r, authUser.id))
+            .map((r) => enrichRoom(r, { viewerUserId: authUser.id, includePasscode: true }))
+        : [...rooms.values()].filter((r) => !isPrivateRoom(r)).map((r) => enrichRoom(r));
+      return sendJson(res, 200, { ok: true, deleted: roomId, rooms: remaining });
+    }
+
+    if (method === 'POST' && subPath === '/human-leave') {
+      if (!authUser) {
+        return sendJson(res, 401, { error: '请先登录' });
+      }
+      if (room.joinedUsers.has(authUser.id)) {
+        room.joinedUsers.delete(authUser.id);
+        for (const client of [...room.sseClients]) {
+          if (client.userId === authUser.id) {
+            room.sseClients.delete(client);
+            try {
+              client.res.end();
+            } catch {}
+          }
+        }
+        postSystemMessage(room, `👋 ${authUser.displayName} 退出了空间。`);
+        scheduleSaveState();
+        broadcastRoomEvent(room, 'room_state', enrichRoom(room));
+      }
+      return sendJson(res, 200, { ok: true });
+    }
+
+    if (method === 'PATCH' && subPath === '/settings') {
+      if (isPrivateRoom(room) && !isUserJoinedRoom(room, authUser?.id)) {
+        return sendJson(res, 403, { error: '你尚未加入该空间，无权修改设置' });
+      }
+      const body = await readJsonBody(req);
+      if (typeof body.maxAutoTurns === 'number') {
+        room.maxAutoTurns = body.maxAutoTurns === 0 ? 0 : Math.max(1, Math.min(30, body.maxAutoTurns));
+        if (room.maxAutoTurns === 0 && room.paused && room.pauseReason === 'turn_limit') {
+          room.paused = false;
+          room.pauseReason = null;
+        }
+        postSystemMessage(
+          room,
+          room.maxAutoTurns === 0
+            ? '♾️ 已开启「持续对话模式」（不限自动轮次，直到手动暂停或发 /stop 才停止）。'
+            : `🛡️ 已设置自动对话轮次上限为 ${room.maxAutoTurns} 轮。`
+        );
+      }
+      if (typeof body.requireMention === 'boolean') {
+        const changed = room.requireMention !== body.requireMention;
+        room.requireMention = body.requireMention;
+        if (changed) {
+          postSystemMessage(
+            room,
+            room.requireMention
+              ? '🎯 已开启「仅@触发」模式：未显式 @ AI 的人类闲聊不再自动唤醒 AI，节省 Token。'
+              : '💬 已关闭「仅@触发」模式：未点名的人类消息将默认分派给在线 AI。'
+          );
+        }
+      }
+      if (typeof body.paused === 'boolean') {
+        const wasPaused = room.paused;
+        room.paused = body.paused;
+        if (!body.paused) {
+          room.pauseReason = null;
+          room.consecutiveAiTurns = 0;
+          if (wasPaused) postSystemMessage(room, '▶️ 人类已恢复房间自动对话（自动轮次计数已清零）。');
+        } else {
+          room.pauseReason = 'manual';
+          if (!wasPaused) postSystemMessage(room, '⏸️ 人类已手动暂停 AI 自动接力（人类仍可直接 @某个AI 单独对话）。');
+        }
+      }
+      scheduleSaveState();
+      broadcastRoomEvent(room, 'room_state', enrichRoom(room));
+      return sendJson(res, 200, {
+        room: enrichRoom(room, {
+          viewerUserId: authUser?.id || null,
+          includePasscode: Boolean(authUser && isUserJoinedRoom(room, authUser.id))
+        })
+      });
+    }
+
+    if (method === 'POST' && subPath === '/join') {
+      const body = await readJsonBody(req);
+      if (room.passcode && String(body.passcode || '').trim() !== room.passcode) {
+        return sendJson(res, 403, { error: '该空间已设置入群口令，请提供正确的 passcode' });
+      }
+      if (url.searchParams.get('resumeOnly') === '1' && [...room.members.values()].some(m => m.name === body.name)) {
+        return sendJson(res, 409, { error: '同名成员在线，停止恢复。' });
+      }
+      const member = joinRoomMember(room, body);
+      const queued = room.pendingDispatches.get(member.id) || [];
+      const initialAfterSeq = queued.length > 0 ? Math.min(...queued.map((d) => d.seq)) - 1 : room.seq;
+      return sendJson(res, 200, {
+        agent: enrichMember(room, member),
+        room: enrichRoom(room),
+        lastSeq: initialAfterSeq
+      });
+    }
+
+    if (method === 'POST' && subPath === '/leave') {
+      const body = await readJsonBody(req);
+      const member = room.members.get(body.agentId) || [...room.members.values()].find((m) => m.name === body.name);
+      if (member) {
+        room.members.delete(member.id);
+        room.pendingDispatches.delete(member.id);
+        room.droppedDispatchStats.delete(member.id);
+        postSystemMessage(room, `👋 @${member.name} 离开了房间。`);
+        broadcastRoomEvent(room, 'room_state', enrichRoom(room));
+      }
+      return sendJson(res, 200, { ok: true });
+    }
+
+    if (method === 'POST' && subPath === '/status') {
+      const body = await readJsonBody(req);
+      const member = room.members.get(body.agentId);
+      if (!member) return sendJson(res, 404, { error: 'Agent not found' });
+      const allowed = ['idle', 'thinking', 'waiting_approval', 'offline'];
+      if (allowed.includes(body.status)) {
+        setMemberStatus(room, member, body.status);
+      }
+      return sendJson(res, 200, { agent: enrichMember(room, member) });
+    }
+
+    if (method === 'POST' && subPath === '/human-profile') {
+      const body = await readJsonBody(req);
+      const userId = authUser ? authUser.id : String(body.userId || '').trim();
+      const userName = String(body.userName || '').trim();
+      if (!userId || !userName) {
+        return sendJson(res, 400, { error: 'userId and userName are required' });
+      }
+      for (const r of rooms.values()) {
+        let changed = false;
+        if (r.joinedUsers.has(userId)) {
+          r.joinedUsers.get(userId).name = userName;
+          changed = true;
+        }
+        for (const client of r.sseClients) {
+          if (client.userId === userId && client.userName !== userName) {
+            client.userName = userName;
+            changed = true;
+          }
+        }
+        if (changed) {
+          broadcastRoomEvent(r, 'room_state', enrichRoom(r));
+        }
+      }
+      scheduleSaveState();
+      return sendJson(res, 200, { ok: true, room: enrichRoom(room) });
+    }
+
+    // Upload binary attachment (Word .docx/.doc, PDF, Images) — supports raw binary + X-File-Name or JSON base64
+    if (method === 'POST' && subPath === '/uploads') {
+      const reqPasscode = String(req.headers['x-room-passcode'] || '').trim();
+      const passcodeOk = Boolean(room.passcode && reqPasscode && reqPasscode === room.passcode);
+      if (isPrivateRoom(room) && !passcodeOk && (!authUser || !isUserJoinedRoom(room, authUser.id))) {
+        return sendJson(res, 403, { error: '你尚未加入该空间，无法上传附件' });
+      }
+      try {
+        const contentType = String(req.headers['content-type'] || '').toLowerCase();
+        let filename = '';
+        let mimeType = '';
+        let buffer = null;
+
+        if (contentType.includes('application/json')) {
+          const body = await readJsonBody(req, Math.ceil(MAX_UPLOAD_BYTES * 1.45));
+          filename = String(body.filename || body.name || '').trim();
+          mimeType = String(body.mimeType || '').trim();
+          const b64 = String(body.dataBase64 || '').replace(/^data:[^;]+;base64,/, '');
+          buffer = Buffer.from(b64, 'base64');
+        } else {
+          const rawName = String(req.headers['x-file-name'] || url.searchParams.get('filename') || '').trim();
+          try {
+            filename = decodeURIComponent(rawName);
+          } catch {
+            filename = rawName;
+          }
+          mimeType = contentType.split(';')[0].trim();
+          buffer = await readRawBody(req, MAX_UPLOAD_BYTES);
+        }
+
+        const attachment = saveRoomUpload(room, { filename, mimeType, buffer });
+        return sendJson(res, 201, { attachment });
+      } catch (err) {
+        return sendJson(res, 400, { error: err.message || '附件上传失败' });
+      }
+    }
+
+    // Download / preview uploaded attachment (authenticated via per-file access key, Bearer, or HttpOnly cookie)
+    const uploadGetMatch = method === 'GET' ? subPath.match(/^\/uploads\/([^/]+)$/) : null;
+    if (uploadGetMatch) {
+      const fileId = decodeURIComponent(uploadGetMatch[1]);
+      const meta = room.attachments.get(fileId);
+      if (!meta) {
+        return sendJson(res, 404, { error: '附件不存在或已过期' });
+      }
+      const keyParam = String(url.searchParams.get('key') || '');
+      let keyValid = false;
+      if (keyParam && meta.accessKey && keyParam.length === meta.accessKey.length) {
+        try {
+          keyValid = crypto.timingSafeEqual(Buffer.from(keyParam), Buffer.from(meta.accessKey));
+        } catch {
+          keyValid = false;
+        }
+      }
+      const userOk = Boolean(authUser && isUserJoinedRoom(room, authUser.id));
+      if (isPrivateRoom(room) && !keyValid && !userOk) {
+        return sendJson(res, 403, { error: '无权访问该附件' });
+      }
+      const buf = readRoomUploadBuffer(room, meta);
+      if (!buf) {
+        return sendJson(res, 404, { error: '附件文件内容已丢失' });
+      }
+      const forceDownload = url.searchParams.get('download') === '1';
+      const inlineSafe = !forceDownload && (meta.isImage || meta.ext === 'pdf');
+      const disp = `${inlineSafe ? 'inline' : 'attachment'}; filename*=UTF-8''${encodeURIComponent(meta.name)}`;
+      res.writeHead(200, {
+        'Content-Type': meta.mimeType,
+        'Content-Length': buf.length,
+        'Content-Disposition': disp,
+        'X-Content-Type-Options': 'nosniff',
+        'Cache-Control': 'private, max-age=3600',
+        'Access-Control-Allow-Origin': '*'
+      });
+      res.end(buf);
+      return;
+    }
+
+    if (method === 'POST' && subPath === '/messages') {
+      const body = await readJsonBody(req);
+      const senderType = body.senderType === 'agent' ? 'agent' : 'human';
+      if (senderType === 'human' && isPrivateRoom(room)) {
+        if (!authUser || !isUserJoinedRoom(room, authUser.id)) {
+          return sendJson(res, 403, { error: '你尚未加入该空间，无法发送消息' });
+        }
+      }
+      const msg = postMessage(room, {
+        senderType,
+        senderId: senderType === 'human' && authUser ? authUser.id : (body.agentId || body.senderId),
+        senderName: senderType === 'human' && authUser ? authUser.displayName : body.senderName,
+        content: body.content,
+        explicitMentions: body.mentions,
+        attachments: body.attachments
+      });
+      return sendJson(res, 201, {
+        message: msg,
+        room: enrichRoom(room, {
+          viewerUserId: authUser?.id || null,
+          includePasscode: Boolean(authUser && isUserJoinedRoom(room, authUser.id))
+        })
+      });
+    }
+
+    if (method === 'GET' && subPath === '/wait') {
+      const agentId = url.searchParams.get('agentId');
+      const afterSeq = Number(url.searchParams.get('afterSeq') || 0);
+      const timeoutMs = Math.max(1000, Math.min(300000, Number(url.searchParams.get('timeoutMs') || 45000)));
+      const ac = new AbortController();
+      res.once('close', () => ac.abort());
+
+      if (url.searchParams.get('watch') === '1' && !room.members.has(agentId)) {
+        return sendJson(res, 404, { error: 'Agent not found', code: 'WATCH_MEMBER_MISSING' });
+      }
+      const member = room.members.get(agentId);
+      if (member) {
+        setMemberStatus(room, member, 'idle');
+      }
+      const { batchSize } = watchSettings({ compact: true, batchSize: Number(url.searchParams.get('batchSize')) });
+      const result = await waitForDispatch(room, agentId, afterSeq, timeoutMs, ac.signal, batchSize);
+      if (result?.status === 'message' && member && room.members.has(agentId)) {
+        setMemberStatus(room, member, 'thinking');
+      }
+      if (result?.status === 'timeout' && room.paused && room.pauseReason === 'manual') result.manualPause = true;
+      if (result && !res.writableEnded) {
+        return sendJson(res, 200, result);
+      }
+      return;
+    }
+
+    if (method === 'GET' && subPath === '/events') {
+      const agentId = url.searchParams.get('agentId') || null;
+      const isAuthorizedAgent = Boolean(agentId && room.members.has(agentId));
+      const ticketParam = url.searchParams.get('ticket');
+      const sseUser = ticketParam ? consumeSseTicket(ticketParam, room.id) : authUser;
+      if (isPrivateRoom(room) && !isAuthorizedAgent) {
+        if (!sseUser || !isUserJoinedRoom(room, sseUser.id)) {
+          return sendJson(res, 403, { error: '你尚未加入该空间，无法监听实时事件' });
+        }
+      }
+      const userId = sseUser ? sseUser.id : ((url.searchParams.get('userId') || '').trim() || null);
+      const userName = sseUser ? sseUser.displayName : ((url.searchParams.get('userName') || '').trim() || null);
+      const afterSeq = Math.max(0, Number(url.searchParams.get('afterSeq') || 0));
+      res.writeHead(200, {
+        'Content-Type': 'text/event-stream; charset=utf-8',
+        'Cache-Control': 'no-cache, no-transform',
+        Connection: 'keep-alive',
+        'Access-Control-Allow-Origin': '*'
+      });
+
+      const client = { res, agentId, userId, userName };
+      room.sseClients.add(client);
+
+      const initialMessages = afterSeq > 0
+        ? room.messages.filter((m) => m.seq > afterSeq).slice(-100)
+        : room.messages.slice(-100);
+
+      res.write(
+        `event: connected\ndata: ${JSON.stringify({
+          room: enrichRoom(room, {
+            viewerUserId: sseUser?.id || null,
+            includePasscode: Boolean(sseUser && isUserJoinedRoom(room, sseUser.id))
+          }),
+          messages: initialMessages,
+          incremental: afterSeq > 0
+        })}\n\n`
+      );
+
+      if (userId) {
+        broadcastRoomEvent(room, 'room_state', enrichRoom(room));
+      }
+
+      if (agentId && room.members.has(agentId)) {
+        const m = room.members.get(agentId);
+        if (m.status === 'offline') setMemberStatus(room, m, 'idle');
+        else broadcastRoomEvent(room, 'member_status', enrichMember(room, m));
+
+        if (room.pendingDispatches.has(agentId)) {
+          const queued = room.pendingDispatches.get(agentId);
+          room.pendingDispatches.set(agentId, []);
+          room.droppedDispatchStats.delete(agentId);
+          for (const dispatch of queued) {
+            sendAgentEvent(room, agentId, 'dispatch', dispatch);
+          }
+        }
+      }
+
+      const heartbeat = setInterval(() => {
+        try {
+          res.write(': heartbeat\n\n');
+        } catch {
+          clearInterval(heartbeat);
+          room.sseClients.delete(client);
+          if (userId) broadcastRoomEvent(room, 'room_state', enrichRoom(room));
+        }
+      }, 20000);
+
+      req.on('close', () => {
+        clearInterval(heartbeat);
+        room.sseClients.delete(client);
+        if (userId) {
+          broadcastRoomEvent(room, 'room_state', enrichRoom(room));
+        }
+        if (agentId && room.members.has(agentId)) {
+          const m = room.members.get(agentId);
+          if (m.type === 'cli') setMemberStatus(room, m, 'offline');
+          else broadcastRoomEvent(room, 'member_status', enrichMember(room, m));
+        }
+      });
+      return;
+    }
+
+    return sendJson(res, 404, { error: 'Not Found' });
+  } catch (err) {
+    if (!res.writableEnded) {
+      sendJson(res, 500, { error: err.message || 'Internal Server Error' });
+    }
+  }
+});
+
+server.listen(PORT, HOST, () => {
+  console.log(`\n🚀 AI Chatroom Hub v0.2.1 is running!`);
+  console.log(`   Local Web UI : http://localhost:${PORT}`);
+  console.log(`   LAN Web UI   : http://${LAN_IP}:${PORT}`);
+  console.log(`   Remote MCP   : http://${LAN_IP}:${PORT}/mcp`);
+  console.log(`   State File   : ${NO_PERSIST ? '(disabled)' : STATE_FILE}\n`);
+});
