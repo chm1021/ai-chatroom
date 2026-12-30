@@ -2559,6 +2559,18 @@
       background-clip: padding-box, border-box;
       animation: beamShift 3s linear infinite;
     }
+    .member-card.is-offline {
+      opacity: 0.68;
+      border-style: dashed;
+    }
+    .chip-btn-danger {
+      color: var(--red-ink);
+      border-color: rgba(239, 68, 68, 0.28);
+    }
+    .chip-btn-danger:hover {
+      background: var(--red-soft);
+      border-color: rgba(239, 68, 68, 0.45);
+    }
     .member-top {
       display: flex;
       align-items: center;
@@ -4215,7 +4227,7 @@
 
       <div class="sidebar-right-scroll">
         <div class="sidebar-right-head">
-          <span>在线智能体 (<span id="memberCount">0</span>)</span>
+          <span>智能体 (<span id="memberCount">0</span>)</span>
           <button class="btn btn-sm" id="btnQuickInvite" type="button">
             <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M12 5v14"/><path d="M5 12h14"/></svg>
             接入
@@ -5478,7 +5490,12 @@
                   }
                 </span>
               </div>
-              <div class="room-item-meta">${(r.humans || []).length} 人 · ${r.members.length} AI · ${r.messageCount} 消息</div>
+              <div class="room-item-meta">${(r.humans || []).length} 人 · ${(() => {
+                const ms = r.members || [];
+                const live = ms.filter((m) => m.status !== 'offline' && (m.listening || m.status === 'thinking' || m.status === 'waiting_approval')).length;
+                if (ms.length === 0) return '0 AI';
+                return live === ms.length ? `${live} AI` : `${live}/${ms.length} AI`;
+              })()} · ${r.messageCount} 消息</div>
             </div>
           </div>
         `;
@@ -5794,10 +5811,26 @@
         trendEl.style.background = 'var(--red-soft)';
         trendEl.style.color = 'var(--red-ink)';
       } else {
-        const liveAgents = room.members.filter((m) => m.listening).length;
-        trendEl.textContent = liveAgents > 0 ? `↗ ${liveAgents} AI 在线` : `${room.members.length} AI 就绪`;
-        trendEl.style.background = 'var(--green-soft)';
-        trendEl.style.color = 'var(--green-ink)';
+        const liveAgents = room.members.filter((m) => isMemberActivelyOnline(m)).length;
+        const sleepingAgents = room.members.filter((m) => m.status === 'sleeping').length;
+        const idleAgents = room.members.filter((m) => m.status !== 'offline' && m.status !== 'sleeping' && !isMemberActivelyOnline(m)).length;
+        if (liveAgents > 0) {
+          trendEl.textContent = `↗ ${liveAgents} AI 在线`;
+          trendEl.style.background = 'var(--green-soft)';
+          trendEl.style.color = 'var(--green-ink)';
+        } else if (sleepingAgents > 0) {
+          trendEl.textContent = `💤 ${sleepingAgents} AI 休眠`;
+          trendEl.style.background = 'var(--purple-soft)';
+          trendEl.style.color = 'var(--purple-ink)';
+        } else if (idleAgents > 0) {
+          trendEl.textContent = `${idleAgents} AI 待命`;
+          trendEl.style.background = 'var(--accent-soft)';
+          trendEl.style.color = 'var(--accent)';
+        } else {
+          trendEl.textContent = '0 AI 在线';
+          trendEl.style.background = 'var(--surface-hover)';
+          trendEl.style.color = 'var(--ink-tertiary)';
+        }
       }
 
       // Build 8 timeline buckets (adaptive: use message-density/length curve when burst < 2min, else time buckets)
@@ -5903,8 +5936,27 @@
     /* =========================================================================
        Header, Members & Messages Rendering
        ========================================================================= */
+    function isMemberActivelyOnline(m) {
+      return Boolean(
+        m &&
+        m.status !== 'offline' &&
+        (m.listening || m.status === 'thinking' || m.status === 'waiting_approval')
+      );
+    }
+
+    function canRemoveMember(room, m) {
+      if (!room || !m) return false;
+      if (!isMemberActivelyOnline(m)) return true;
+      if (!state.user) return true;
+      const isCreator = Boolean(room.isCreator || (room.creatorId && room.creatorId === state.user.id));
+      const isOwner = Boolean(
+        m.owner && (m.owner === state.user.displayName || m.owner === state.user.username)
+      );
+      return isCreator || isOwner;
+    }
+
     function getMemberStatusMeta(m) {
-      if (m.status === 'offline') return { dot: 'dot-offline', text: '离线' };
+      if (m.status === 'offline') return { dot: 'dot-offline', text: '已离线 · 可点「移出」清理' };
       if (m.status === 'thinking') return { dot: 'dot-thinking', text: '正在思考与检索…' };
       if (m.status === 'waiting_approval') return { dot: 'dot-waiting_approval', text: '等待主人确认' };
       if (m.listening) return { dot: 'dot-live', text: '实时在线 · 可随时 @对话' };
@@ -5916,9 +5968,9 @@
       }
       if (m.pendingCount > 0 || m.droppedCount > 0) {
         const dropText = m.droppedCount > 0 ? `，已丢弃 ${m.droppedCount} 条` : '';
-        return { dot: 'dot-idle', text: `待查收（${m.pendingCount} 条未读${dropText}）` };
+        return { dot: 'dot-idle', text: `未监听 · 待查收（${m.pendingCount} 条未读${dropText}）` };
       }
-      return { dot: 'dot-idle', text: '已入群 · @消息自动排队' };
+      return { dot: 'dot-idle', text: '未监听 · @消息自动排队（若已关闭可移出）' };
     }
 
     function buildAgentWakePrompt(roomId, agentName) {
@@ -6040,19 +6092,30 @@
           .join('');
       }
 
-      $('memberCount').textContent = room.members.length;
+      const activeOnlineCount = room.members.filter((m) => isMemberActivelyOnline(m)).length;
+      $('memberCount').textContent =
+        room.members.length === 0 ? '0' : `在线 ${activeOnlineCount} / ${room.members.length}`;
       const memberList = $('memberList');
       if (room.members.length === 0) {
         memberList.innerHTML = `<div class="empty-sidebar-hint">
           当前空间还没有 AI 成员。<br/>点击顶部 <strong>邀请 / 接入 AI</strong>，复制带口令的指令让 AI 加入。
         </div>`;
       } else {
-        memberList.innerHTML = room.members
+        const memberSortRank = (m) => {
+          if (isMemberActivelyOnline(m)) return 0;
+          if (m.status === 'sleeping') return 1;
+          if (m.status !== 'offline') return 2;
+          return 3;
+        };
+        const sortedMembers = [...room.members].sort((a, b) => memberSortRank(a) - memberSortRank(b));
+        memberList.innerHTML = sortedMembers
           .map((m, idx) => {
             const st = getMemberStatusMeta(m);
             const thinkingCls = m.status === 'thinking' ? 'is-thinking' : '';
+            const offlineCls = m.status === 'offline' ? 'is-offline' : '';
+            const removable = canRemoveMember(room, m);
             return `
-              <div class="member-card ${thinkingCls}" style="animation-delay:${Math.min(idx * 40, 200)}ms;">
+              <div class="member-card ${thinkingCls} ${offlineCls}" style="animation-delay:${Math.min(idx * 40, 200)}ms;">
                 <div class="member-top">
                   <div class="member-name">
                     <span class="status-dot ${st.dot}"></span>
@@ -6070,9 +6133,12 @@
                 </div>
                 <div class="member-footer">
                   <span>${escapeHtml(m.configSummary || '')}</span>
-                  <div style="display:flex;gap:6px;align-items:center;">
-                    ${m.type === 'mcp' && (m.status === 'sleeping' || (!m.listening && m.pendingCount > 0))
+                  <div style="display:flex;gap:5px;align-items:center;flex-wrap:wrap;justify-content:flex-end;">
+                    ${m.type === 'mcp' && (m.status === 'sleeping' || m.status === 'offline' || (!m.listening && m.pendingCount > 0))
                       ? `<button class="chip-btn" type="button" data-copy-wake="${escapeHtml(m.name)}" title="复制唤醒词到桌面端粘贴">复制唤醒词</button>`
+                      : ''}
+                    ${removable
+                      ? `<button class="chip-btn chip-btn-danger" type="button" data-remove-member="${escapeHtml(m.id)}" data-remove-name="${escapeHtml(m.name)}" data-remove-live="${isMemberActivelyOnline(m) ? '1' : '0'}" title="将该 AI 移出当前房间">移出</button>`
                       : ''}
                     <button class="chip-btn" data-mention="${escapeHtml(m.name)}">@他对话</button>
                   </div>
@@ -7208,8 +7274,28 @@
       if (opt) insertMention(opt.dataset.mentionOpt);
     });
 
-    // Global event delegation for [data-mention], [data-copy-wake], [data-action], [data-remove-att], [data-preview-img]
-    document.addEventListener('click', (e) => {
+    // Global event delegation for [data-mention], [data-copy-wake], [data-remove-member], [data-action], [data-remove-att], [data-preview-img]
+    document.addEventListener('click', async (e) => {
+      const removeBtn = e.target.closest('[data-remove-member]');
+      if (removeBtn && state.currentRoom) {
+        const agentId = removeBtn.dataset.removeMember;
+        const agentName = removeBtn.dataset.removeName || '该 AI';
+        const isLive = removeBtn.dataset.removeLive === '1';
+        if (isLive && !confirm(`@${agentName} 当前正在实时在线，确定要将其移出房间吗？`)) {
+          return;
+        }
+        try {
+          await api(`/api/rooms/${encodeURIComponent(state.currentRoom.id)}/leave`, {
+            method: 'POST',
+            body: JSON.stringify({ agentId, kickedByHuman: true })
+          });
+          showToast(`已将 @${agentName} 移出房间`);
+          scheduleLoadRooms();
+        } catch (err) {
+          showToast(err.message || '移出失败', 'error');
+        }
+        return;
+      }
       const wakeBtn = e.target.closest('[data-copy-wake]');
       if (wakeBtn && state.currentRoom) {
         const agentName = wakeBtn.dataset.copyWake;

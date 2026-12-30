@@ -57,10 +57,24 @@ const TASK_TIMEOUT_MS = (() => {
   return 10 * 60 * 1000;
 })();
 
+const MCP_STALE_OFFLINE_MS = (() => {
+  if (process.env.MCP_STALE_OFFLINE_SECONDS !== undefined && process.env.MCP_STALE_OFFLINE_SECONDS !== '') {
+    const secs = Number(process.env.MCP_STALE_OFFLINE_SECONDS);
+    if (Number.isFinite(secs)) return secs <= 0 ? 0 : Math.max(200, Math.round(secs * 1000));
+  }
+  if (process.env.MCP_STALE_OFFLINE_MINUTES !== undefined && process.env.MCP_STALE_OFFLINE_MINUTES !== '') {
+    const mins = Number(process.env.MCP_STALE_OFFLINE_MINUTES);
+    if (Number.isFinite(mins)) return mins <= 0 ? 0 : Math.max(1000, Math.round(mins * 60 * 1000));
+  }
+  return 10 * 60 * 1000;
+})();
+
 const TIMEOUT_CHECK_INTERVAL_MS = (() => {
   const custom = Number(process.env.TIMEOUT_CHECK_INTERVAL_MS);
   if (Number.isFinite(custom) && custom >= 50) return Math.round(custom);
-  return Math.min(30_000, Math.max(150, Math.floor(TASK_TIMEOUT_MS / 2)));
+  const candidates = [TASK_TIMEOUT_MS];
+  if (MCP_STALE_OFFLINE_MS > 0) candidates.push(MCP_STALE_OFFLINE_MS);
+  return Math.min(30_000, Math.max(150, Math.floor(Math.min(...candidates) / 2)));
 })();
 
 // Pure-MCP Desktop Wait Optimization settings (all server-side, zero extra client config)
@@ -1069,6 +1083,36 @@ function postSystemMessage(room, content) {
   return msg;
 }
 
+function removeRoomMember(room, member, { kickedBy = null } = {}) {
+  if (!room || !member) return false;
+  room.members.delete(member.id);
+  room.pendingDispatches.delete(member.id);
+  room.droppedDispatchStats.delete(member.id);
+  const waiterSet = room.waiters.get(member.id);
+  if (waiterSet) {
+    for (const w of waiterSet) {
+      clearTimeout(w.timer);
+    }
+    room.waiters.delete(member.id);
+  }
+  for (const s of mcpSessions.values()) {
+    if (s.roomId === room.id && s.agentId === member.id) {
+      s.agentId = null;
+      s.persistedRestorable = false;
+      s.hadUnknownIncomingSession = false;
+      s.consecutiveTimeouts = 0;
+      s.idleWaitStartedAt = null;
+    }
+  }
+  const notice = kickedBy
+    ? `🧹 ${kickedBy} 已将 @${member.name} 移出房间。`
+    : `👋 @${member.name} 离开了房间。`;
+  postSystemMessage(room, notice);
+  broadcastRoomEvent(room, 'room_state', enrichRoom(room));
+  scheduleSaveState();
+  return true;
+}
+
 function setMemberStatus(room, member, status) {
   if (!member) return;
   const changed = member.status !== status;
@@ -1911,8 +1955,29 @@ function runTimeoutEscalationCheck() {
       }
     }
 
+    let membersStatusChanged = false;
+    if (MCP_STALE_OFFLINE_MS > 0) {
+      for (const member of room.members.values()) {
+        if (member.type !== 'mcp') continue;
+        if (member.status === 'offline' || member.status === 'sleeping') continue;
+        if (isMemberActivelyListening(room, member)) continue;
+        const linked = findMcpSessionByAgent(room.id, member.id);
+        if (linked && linked.mcpSseCount > 0) continue;
+        const refTs = Date.parse(member.lastSeen || member.joinedAt);
+        if (!Number.isFinite(refTs)) continue;
+        if (now - refTs >= MCP_STALE_OFFLINE_MS) {
+          setMemberStatus(room, member, 'offline');
+          membersStatusChanged = true;
+          roomChanged = true;
+        }
+      }
+    }
+
     if (tasksChanged) {
       broadcastRoomEvent(room, 'task_updated', { task: latestTask, tasks: [...room.tasks.values()] });
+    }
+    if (membersStatusChanged) {
+      broadcastRoomEvent(room, 'room_state', enrichRoom(room));
     }
     if (roomChanged) {
       scheduleSaveState();
@@ -3144,6 +3209,7 @@ async function handleMcpRoute(req, res, url) {
     const accept = String(req.headers.accept || '');
     if (accept.includes('text/event-stream')) {
       const session = getOrCreateMcpSession(req, url, false);
+      session.mcpSseCount = (session.mcpSseCount || 0) + 1;
       res.writeHead(200, {
         ...corsHeaders,
         'Content-Type': 'text/event-stream; charset=utf-8',
@@ -3159,7 +3225,19 @@ async function handleMcpRoute(req, res, url) {
           clearInterval(hb);
         }
       }, 20000);
-      req.on('close', () => clearInterval(hb));
+      req.on('close', () => {
+        clearInterval(hb);
+        session.mcpSseCount = Math.max(0, (session.mcpSseCount || 1) - 1);
+        if (session.mcpSseCount === 0 && session.roomId && session.agentId) {
+          const r = rooms.get(session.roomId);
+          const m = r?.members.get(session.agentId);
+          if (m && m.type === 'mcp' && !isMemberActivelyListening(r, m) && m.status !== 'sleeping' && m.status !== 'offline') {
+            setMemberStatus(r, m, 'offline');
+            broadcastRoomEvent(r, 'room_state', enrichRoom(r));
+            scheduleSaveState();
+          }
+        }
+      });
       return;
     }
 
@@ -3914,15 +3992,42 @@ const server = http.createServer(async (req, res) => {
 
     if (method === 'POST' && subPath === '/leave') {
       const body = await readJsonBody(req);
+      const kickedByHuman = Boolean(body.kickedByHuman);
       const member = room.members.get(body.agentId) || [...room.members.values()].find((m) => m.name === body.name);
-      if (member) {
-        room.members.delete(member.id);
-        room.pendingDispatches.delete(member.id);
-        room.droppedDispatchStats.delete(member.id);
-        postSystemMessage(room, `👋 @${member.name} 离开了房间。`);
-        broadcastRoomEvent(room, 'room_state', enrichRoom(room));
+      if (!member) {
+        return sendJson(res, 200, { ok: true });
       }
-      return sendJson(res, 200, { ok: true });
+      if (kickedByHuman) {
+        if (isPrivateRoom(room) && (!authUser || !isUserJoinedRoom(room, authUser.id))) {
+          return sendJson(res, 403, { error: '你尚未加入该空间，无法移出成员' });
+        }
+        const isCreator = Boolean(authUser && room.creatorId && room.creatorId === authUser.id);
+        const isOwner = Boolean(
+          authUser &&
+          member.owner &&
+          (member.owner === authUser.displayName || member.owner === authUser.username)
+        );
+        const isActivelyLive =
+          member.status !== 'offline' &&
+          (isMemberActivelyListening(room, member) || member.status === 'thinking' || member.status === 'waiting_approval');
+        if (authUser && isActivelyLive && !isCreator && !isOwner) {
+          return sendJson(res, 403, { error: '仅房主或该 AI 的主人可移出正在实时在线的智能体' });
+        }
+        removeRoomMember(room, member, { kickedBy: authUser?.displayName || '成员' });
+      } else {
+        if (isPrivateRoom(room) && (!body.agentId || body.agentId !== member.id) && (!authUser || !isUserJoinedRoom(room, authUser.id))) {
+          return sendJson(res, 403, { error: '无权移出该成员' });
+        }
+        removeRoomMember(room, member);
+      }
+      return sendJson(res, 200, {
+        ok: true,
+        removed: member.name,
+        room: enrichRoom(room, {
+          viewerUserId: authUser?.id || null,
+          includePasscode: Boolean(authUser && isUserJoinedRoom(room, authUser.id))
+        })
+      });
     }
 
     if (method === 'POST' && subPath === '/status') {

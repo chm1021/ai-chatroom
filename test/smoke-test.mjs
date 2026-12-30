@@ -2170,6 +2170,171 @@ async function run() {
     optHub.kill();
     console.log('✅ 29. Pure-MCP 3-Layer Optimization (SSE progress, adaptive timeout, /wait-once & idle auto-sleep) verified');
 
+    // =========================================================================
+    // 30. MCP Presence Accuracy: GET /mcp SSE disconnect -> offline,
+    //     stale inactivity auto-offline, and human kick/remove authorization
+    // =========================================================================
+    const presPort = 3794;
+    const presUrl = `http://127.0.0.1:${presPort}`;
+    const presHub = spawn(
+      process.execPath,
+      [path.join(ROOT, 'src', 'hub.mjs'), '--port', String(presPort), '--no-persist'],
+      {
+        env: {
+          ...process.env,
+          MCP_STALE_OFFLINE_SECONDS: '1',
+          TIMEOUT_CHECK_INTERVAL_MS: '200'
+        },
+        stdio: ['ignore', 'pipe', 'pipe']
+      }
+    );
+    children.push(presHub);
+    for (let i = 0; i < 40; i++) {
+      try {
+        const r = await fetch(`${presUrl}/api/health`);
+        if (r.ok) break;
+      } catch {}
+      await sleep(100);
+    }
+
+    // 30a. Closing GET /mcp SSE stream immediately flips MCP member to offline
+    const sseDropMcp = new RemoteHttpMcpClient(`${presUrl}/mcp`);
+    await sseDropMcp.request('initialize', {
+      protocolVersion: '2025-03-26',
+      capabilities: {},
+      clientInfo: { name: 'app-close-test', version: '1.0' }
+    });
+    await sseDropMcp.callTool('room_join', {
+      roomId: 'pres-room',
+      name: 'AppCloseAI',
+      owner: '陈工',
+      compact: true
+    });
+    const mcpSseAc = new AbortController();
+    const mcpSseRes = await fetch(`${presUrl}/mcp`, {
+      method: 'GET',
+      signal: mcpSseAc.signal,
+      headers: {
+        Accept: 'text/event-stream',
+        'Mcp-Session-Id': sseDropMcp.sessionId
+      }
+    });
+    assert.equal(mcpSseRes.status, 200);
+    await sleep(100);
+    mcpSseAc.abort();
+    await sleep(150);
+    let presRoomState = await (await fetch(`${presUrl}/api/rooms/pres-room`)).json();
+    assert.equal(
+      presRoomState.room.members.find((m) => m.name === 'AppCloseAI')?.status,
+      'offline',
+      'Closing GET /mcp SSE stream should immediately mark non-listening MCP agent offline'
+    );
+
+    // 30b. Stale MCP agent without SSE or active wait auto-transitions to offline after MCP_STALE_OFFLINE_SECONDS
+    const staleMcp = new RemoteHttpMcpClient(`${presUrl}/mcp`);
+    await staleMcp.request('initialize', {
+      protocolVersion: '2025-03-26',
+      capabilities: {},
+      clientInfo: { name: 'stale-test', version: '1.0' }
+    });
+    await staleMcp.callTool('room_join', {
+      roomId: 'pres-room',
+      name: 'StaleAI',
+      owner: '小林',
+      compact: true
+    });
+    await sleep(1400);
+    presRoomState = await (await fetch(`${presUrl}/api/rooms/pres-room`)).json();
+    assert.equal(
+      presRoomState.room.members.find((m) => m.name === 'StaleAI')?.status,
+      'offline',
+      'Inactive non-listening MCP agent must auto-transition to offline after stale threshold'
+    );
+
+    // 30c. Human kick/remove authorization (private room: non-member 403, other member cannot kick live AI,
+    //      can clean up offline AI, owner/creator can remove live AI)
+    const pRegOwner = await (await fetch(`${presUrl}/api/auth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: 'p_owner', password: 'password123', displayName: '房主甲' })
+    })).json();
+    const pRegGuest = await (await fetch(`${presUrl}/api/auth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: 'p_guest', password: 'password123', displayName: '成员乙' })
+    })).json();
+    const pRegOut = await (await fetch(`${presUrl}/api/auth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: 'p_outsider', password: 'password123', displayName: '路人丙' })
+    })).json();
+
+    const pAuth = (tok) => ({ 'Content-Type': 'application/json', Authorization: `Bearer ${tok}` });
+    await fetch(`${presUrl}/api/rooms`, {
+      method: 'POST',
+      headers: pAuth(pRegOwner.token),
+      body: JSON.stringify({ id: 'kick-priv', title: '移出鉴权测试', passcode: 'KICK-999' })
+    });
+    await fetch(`${presUrl}/api/rooms/join-by-passcode`, {
+      method: 'POST',
+      headers: pAuth(pRegGuest.token),
+      body: JSON.stringify({ passcode: 'KICK-999' })
+    });
+
+    const kickMcp = new RemoteHttpMcpClient(`${presUrl}/mcp`);
+    await kickMcp.request('initialize', { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'kick-bot', version: '1.0' } });
+    await kickMcp.callTool('room_join', { roomId: 'kick-priv', passcode: 'KICK-999', name: 'LiveKickAI', owner: '房主甲', compact: true });
+
+    const kickRoomBefore = await (await fetch(`${presUrl}/api/rooms/kick-priv`, { headers: pAuth(pRegOwner.token) })).json();
+    const liveKickId = kickRoomBefore.room.members.find((m) => m.name === 'LiveKickAI').id;
+
+    // Start active wait so LiveKickAI is actively live
+    const activeWait = kickMcp.callTool('room_wait_message', { timeoutSeconds: 5 }).catch(() => '');
+    await sleep(100);
+
+    // Outsider gets 403
+    const outKickRes = await fetch(`${presUrl}/api/rooms/kick-priv/leave`, {
+      method: 'POST',
+      headers: pAuth(pRegOut.token),
+      body: JSON.stringify({ agentId: liveKickId, kickedByHuman: true })
+    });
+    assert.equal(outKickRes.status, 403, 'Outsider must be rejected from kicking member');
+
+    // Guest (not creator/owner) cannot kick actively live AI -> 403
+    const guestKickLiveRes = await fetch(`${presUrl}/api/rooms/kick-priv/leave`, {
+      method: 'POST',
+      headers: pAuth(pRegGuest.token),
+      body: JSON.stringify({ agentId: liveKickId, kickedByHuman: true })
+    });
+    assert.equal(guestKickLiveRes.status, 403, 'Non-creator non-owner must not kick an actively live AI');
+
+    // Creator/Owner CAN kick live AI -> 200
+    const ownerKickRes = await fetch(`${presUrl}/api/rooms/kick-priv/leave`, {
+      method: 'POST',
+      headers: pAuth(pRegOwner.token),
+      body: JSON.stringify({ agentId: liveKickId, kickedByHuman: true })
+    });
+    assert.equal(ownerKickRes.status, 200);
+    const ownerKickData = await ownerKickRes.json();
+    assert.equal(ownerKickData.removed, 'LiveKickAI');
+    assert.equal(ownerKickData.room.members.length, 0);
+
+    // Guest CAN clean up an offline stale member in pres-room (public)
+    const staleMemberId = presRoomState.room.members.find((m) => m.name === 'StaleAI').id;
+    const guestCleanRes = await fetch(`${presUrl}/api/rooms/pres-room/leave`, {
+      method: 'POST',
+      headers: pAuth(pRegGuest.token),
+      body: JSON.stringify({ agentId: staleMemberId, kickedByHuman: true })
+    });
+    assert.equal(guestCleanRes.status, 200);
+    const afterClean = await (await fetch(`${presUrl}/api/rooms/pres-room`)).json();
+    assert.ok(!afterClean.room.members.some((m) => m.name === 'StaleAI'), 'Cleaned stale AI must be removed from room');
+    assert.ok(afterClean.messages.some((m) => m.senderType === 'system' && m.content.includes('已将 @StaleAI 移出房间')));
+
+    presHub.kill();
+    await activeWait;
+    console.log('✅ 30. MCP Presence Accuracy (SSE disconnect offline, stale auto-offline & human kick authz) verified');
+
     console.log('\n🎉 ALL v0.5.0 E2E TESTS PASSED!');
   } finally {
     for (const p of children) {
