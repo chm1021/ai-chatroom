@@ -139,7 +139,7 @@ async function run() {
     assert.ok(remoteMcp.sessionId, 'Mcp-Session-Id header missing');
 
     const toolsR = await remoteMcp.request('tools/list');
-    assert.equal(toolsR.result.tools.length, 11);
+    assert.equal(toolsR.result.tools.length, 15);
 
     const joinedR = await remoteMcp.callTool('room_join', {
       roomId: 'human-chat',
@@ -931,7 +931,7 @@ async function run() {
     assert.ok(histSchema?.afterSeq && histSchema?.maxChars, 'room_history must expose afterSeq and maxChars');
     const joinSchema = optTools.find((t) => t.name === 'room_join')?.inputSchema?.properties;
     assert.ok(joinSchema?.capabilities && joinSchema?.maxChars, 'room_join must expose capabilities and maxChars');
-    assert.ok(JSON.stringify(optTools).length < 5600, `Lean tool schema should stay compact, got ${JSON.stringify(optTools).length} chars`);
+    assert.ok(JSON.stringify(optTools).length < 7400, `Lean tool schema should stay compact, got ${JSON.stringify(optTools).length} chars`);
 
     await optMcp.callTool('room_join', { roomId: 'opt-room', name: 'OptBot', owner: 'QA', compact: true, batchSize: 4 });
     // Enable requireMention -> unmentioned human chat must NOT wake up OptBot
@@ -1256,7 +1256,17 @@ async function run() {
     // Verify Web UI HTML has zero inline onclick= handlers and valid JS
     const webHtml = fs.readFileSync(path.join(ROOT, 'src', 'web', 'index.html'), 'utf8');
     assert.ok(!/\son(click|change|input|keydown|submit)=/i.test(webHtml), 'index.html must not contain inline event handlers');
-    assert.ok(webHtml.includes('id="taskList"') && webHtml.includes('buildTaskRefCardHtml') && webHtml.includes('cap-tag'), 'index.html must include task board, task ref card renderer & capability tags');
+    assert.ok(
+      webHtml.includes('id="taskList"') &&
+      webHtml.includes('buildTaskRefCardHtml') &&
+      webHtml.includes('cap-tag') &&
+      webHtml.includes('id="btnOpenDigest"') &&
+      webHtml.includes('id="btnOpenStats"') &&
+      webHtml.includes('id="decisionList"') &&
+      webHtml.includes('task-overdue-pill') &&
+      webHtml.includes('stats-bar-fill'),
+      'index.html must include Phase 1 & Phase 2 UI components'
+    );
     const scriptMatch = webHtml.match(/<script>([\s\S]*?)<\/script>/);
     assert.ok(scriptMatch, 'index.html must contain main script');
     new Function(scriptMatch[1]);
@@ -1611,7 +1621,329 @@ async function run() {
     await hoB.callTool('room_leave', {});
     console.log('✅ 24. Feature 3: Context Handoff (<=8000 truncation), room_join maxChars & Legacy state.json persistence verified');
 
-    console.log('\n🎉 ALL v0.4.0 E2E TESTS PASSED!');
+    // =========================================================================
+    // 25. Phase 2 Feature 2: Decisions (record, keyword search, Web API & handoff attachment)
+    // =========================================================================
+    const decLead = new RemoteHttpMcpClient(remoteUrl);
+    await decLead.request('initialize', { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'dec-lead', version: '1.0' } });
+    await decLead.callTool('room_join', { roomId: 'decision-room', name: 'DecLead', owner: '陈工', compact: true });
+
+    const decPeer = new RemoteHttpMcpClient(remoteUrl);
+    await decPeer.request('initialize', { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'dec-peer', version: '1.0' } });
+    await decPeer.callTool('room_join', { roomId: 'decision-room', name: 'DecPeer', owner: '小林', compact: true });
+
+    const decTaskOut = await decLead.callTool('task_create', {
+      title: '统一鉴权 Key 规范',
+      goal: '前后端统一 resource#action',
+      assignee: 'DecLead'
+    });
+    const decTaskId = decTaskOut.match(/#task-([a-z0-9]+)/i)[1];
+    await decLead.callTool('room_wait_message', { timeoutSeconds: 5 });
+
+    const rec1 = await decLead.callTool('decision_record', {
+      title: '权限 Key 格式拍板',
+      content: '前后端统一采用 resource#action 完整格式，兼容旧菜单编号。',
+      relatedTaskId: decTaskId
+    });
+    assert.ok(rec1.includes('#dec-') && rec1.includes(`#task-${decTaskId}`));
+
+    await decLead.callTool('decision_record', {
+      title: '缓存过期策略',
+      content: '用户权限缓存 TTL 设为 5 分钟，变更时主动失效。'
+    });
+
+    // Human web API decision creation
+    const humanDecRes = await fetch(`${HUB_URL}/api/rooms/decision-room/decisions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title: '上线窗口约定', content: '周四晚 20:00 灰度发布', creator: '项目经理' })
+    });
+    assert.equal(humanDecRes.status, 201);
+
+    // decision_list + keyword search (HTTP MCP & stdio MCP)
+    const allDecText = await decLead.callTool('decision_list', {});
+    assert.ok(allDecText.includes('权限 Key 格式拍板') && allDecText.includes('缓存过期策略') && allDecText.includes('上线窗口约定'));
+    const kwDecText = await decLead.callTool('decision_list', { keyword: 'TTL' });
+    assert.ok(kwDecText.includes('缓存过期策略') && !kwDecText.includes('上线窗口约定'));
+
+    await busyStdio.callTool('room_join', { roomId: 'decision-room', name: 'StdioDec', owner: 'QA', compact: true });
+    const stdioDecSearch = await busyStdio.callTool('decision_list', { roomId: 'decision-room', keyword: '灰度' });
+    assert.ok(stdioDecSearch.includes('上线窗口约定'));
+    await busyStdio.callTool('room_leave', {});
+
+    // Handoff task WITH relatedTaskId decision -> attaches matched decision!
+    const peerWaitDec = decPeer.callTool('room_wait_message', { timeoutSeconds: 10 });
+    await sleep(80);
+    await decLead.callTool('task_handoff', { taskId: decTaskId, targetAssignee: 'DecPeer' });
+    const peerGotDec = await peerWaitDec;
+    const decSection = (peerGotDec.split('=== 相关决策记录 ===')[1] || '').split('=== 相关上下文消息 ===')[0] || '';
+    assert.ok(
+      decSection.includes('权限 Key 格式拍板') && !decSection.includes('缓存过期策略'),
+      `Expected matched relatedTaskId decision in handoff decision section, got:\n${decSection}`
+    );
+
+    // Handoff another task WITHOUT relatedTaskId decision -> falls back to latest 3 decisions!
+    const unlinkedTaskOut = await decLead.callTool('task_create', { title: '发布前检查', goal: '核对清单', assignee: 'DecLead' });
+    const unlinkedTaskId = unlinkedTaskOut.match(/#task-([a-z0-9]+)/i)[1];
+    await decLead.callTool('room_wait_message', { timeoutSeconds: 5 });
+    const fallbackHandoff = await (await fetch(`${HUB_URL}/api/rooms/decision-room/tasks/${encodeURIComponent(unlinkedTaskId)}/handoff`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ targetAssignee: 'DecPeer', actor: '项目经理' })
+    })).json();
+    assert.ok(
+      fallbackHandoff.handoffPackage.includes('相关决策记录') &&
+      fallbackHandoff.handoffPackage.includes('上线窗口约定') &&
+      fallbackHandoff.handoffPackage.includes('缓存过期策略'),
+      'Unlinked task handoff should attach latest 3 room decisions'
+    );
+    await decLead.callTool('room_leave', {});
+    await decPeer.callTool('room_leave', {});
+    console.log('✅ 25. Phase 2 Feature 2: Decisions (record, keyword search, Web API & handoff attachment) verified');
+
+    // =========================================================================
+    // 26. Phase 2 Feature 1: Async Inbox & Rule-based Room Digest (MCP + Web)
+    // =========================================================================
+    const digA = new RemoteHttpMcpClient(remoteUrl);
+    await digA.request('initialize', { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'dig-a', version: '1.0' } });
+    await digA.callTool('room_join', { roomId: 'digest-room', name: 'DigestWorker', owner: '小林', compact: true });
+
+    const digB = new RemoteHttpMcpClient(remoteUrl);
+    await digB.request('initialize', { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'dig-b', version: '1.0' } });
+    await digB.callTool('room_join', { roomId: 'digest-room', name: 'DigestLead', owner: '陈工', compact: true });
+
+    // Create 3 tasks: 1 done, 1 pending assigned to DigestWorker, 1 blocked
+    const doneTaskText = await digB.callTool('task_create', { title: '数据库索引优化', goal: '提速查询', assignee: 'DigestLead' });
+    const doneTaskId = doneTaskText.match(/#task-([a-z0-9]+)/i)[1];
+    await digB.callTool('task_update', { taskId: doneTaskId, status: 'done', result: '查询耗时从 800ms 降至 15ms' });
+
+    const pendTaskText = await digB.callTool('task_create', { title: '前端表格分页改造', goal: '支持后端分页', assignee: 'DigestWorker' });
+    const pendTaskId = pendTaskText.match(/#task-([a-z0-9]+)/i)[1];
+
+    const blkTaskText = await digB.callTool('task_create', { title: '支付回调联调', goal: '验证签名', assignee: 'DigestLead' });
+    const blkTaskId = blkTaskText.match(/#task-([a-z0-9]+)/i)[1];
+    await digB.callTool('task_update', { taskId: blkTaskId, status: 'blocked', blocker: '沙箱商户密钥未下发' });
+
+    await digB.callTool('decision_record', { title: '分页参数统一', content: '统一使用 pageNo / pageSize', relatedTaskId: pendTaskId });
+    await digB.callTool('room_send', { content: '@DigestWorker 回来请确认一下分页字段兼容性' });
+    await fetch(`${HUB_URL}/api/rooms/digest-room/settings`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ paused: true })
+    });
+
+    const digestText = await digA.callTool('room_digest', {});
+    assert.ok(digestText.includes('【① 结论】') && digestText.includes(`#task-${doneTaskId}`) && digestText.includes('分页参数统一'), `Digest section 1 missing conclusions:\n${digestText}`);
+    assert.ok(digestText.includes('【② 待你拍板】') && digestText.includes(`#task-${pendTaskId}`) && digestText.includes('未回复') && digestText.includes(`#task-${blkTaskId}`), `Digest section 2 missing action items:\n${digestText}`);
+    assert.ok(digestText.includes('【③ 阻塞与异常】') && digestText.includes('沙箱商户密钥未下发') && digestText.includes('已暂停'), `Digest section 3 missing blockers/pause:\n${digestText}`);
+
+    // Second call without new events -> conclusions section must report "无", while explicit sinceSeq=0 replays them
+    const digestNext = await digA.callTool('room_digest', {});
+    assert.ok(digestNext.includes('【① 结论】\n无'), `Expected empty conclusions after cursor advance, got:\n${digestNext}`);
+    const digestReplay = await digA.callTool('room_digest', { sinceSeq: 0 });
+    assert.ok(digestReplay.includes(`#task-${doneTaskId}`) && digestReplay.includes('分页参数统一'));
+
+    // Logged-in human user digest & cursor ack via Web API
+    const digPrivRoomRes = await fetch(`${HUB_URL}/api/rooms`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${secAuth.token}` },
+      body: JSON.stringify({ id: 'digest-human-room', title: '人类摘要测试房', passcode: 'DIG888' })
+    });
+    assert.equal(digPrivRoomRes.status, 201);
+    await fetch(`${HUB_URL}/api/rooms/digest-human-room/decisions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${secAuth.token}` },
+      body: JSON.stringify({ title: '人类决策测试', content: '确认上线计划' })
+    });
+    const humanDig1 = await (await fetch(`${HUB_URL}/api/rooms/digest-human-room/digest`, {
+      headers: { Authorization: `Bearer ${secAuth.token}` }
+    })).json();
+    assert.equal(humanDig1.digest.conclusions.length, 1);
+    await fetch(`${HUB_URL}/api/rooms/digest-human-room/digest/ack`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${secAuth.token}` },
+      body: JSON.stringify({ seq: humanDig1.digest.latestSeq })
+    });
+    const humanDig2 = await (await fetch(`${HUB_URL}/api/rooms/digest-human-room/digest`, {
+      headers: { Authorization: `Bearer ${secAuth.token}` }
+    })).json();
+    assert.equal(humanDig2.digest.conclusions.length, 0, 'After digest/ack, older conclusions must not repeat');
+
+    // Stdio MCP room_digest check
+    await busyStdio.callTool('room_join', { roomId: 'digest-room', name: 'StdioDig', owner: 'QA', compact: true });
+    const stdioDig = await busyStdio.callTool('room_digest', { roomId: 'digest-room', sinceSeq: 0 });
+    assert.ok(stdioDig.includes('【① 结论】') && stdioDig.includes('【③ 阻塞与异常】'));
+    await busyStdio.callTool('room_leave', {});
+    await digA.callTool('room_leave', {});
+    await digB.callTool('room_leave', {});
+    console.log('✅ 26. Phase 2 Feature 1: Async Inbox & Rule-based Room Digest (MCP + Web + cursor) verified');
+
+    // =========================================================================
+    // 27. Phase 2 Feature 3: Timeout Escalation (short injected threshold + restart dedup)
+    // =========================================================================
+    const toDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-chatroom-timeout-'));
+    const toPort = 3796;
+    const toUrl = `http://127.0.0.1:${toPort}`;
+    const startTimeoutHub = async () => {
+      const p = spawn(process.execPath, [path.join(ROOT, 'src', 'hub.mjs'), '--port', String(toPort)], {
+        env: {
+          ...process.env,
+          AI_ROOM_DATA_DIR: toDir,
+          AI_ROOM_NO_PERSIST: '0',
+          TASK_TIMEOUT_SECONDS: '1',
+          TIMEOUT_CHECK_INTERVAL_MS: '200'
+        },
+        stdio: ['ignore', 'pipe', 'pipe']
+      });
+      children.push(p);
+      for (let i = 0; i < 40; i++) {
+        try {
+          const r = await fetch(`${toUrl}/api/health`);
+          if (r.ok) return p;
+        } catch {}
+        await sleep(100);
+      }
+      throw new Error('Timeout test hub failed to start');
+    };
+    try {
+      const tHub1 = await startTimeoutHub();
+      const slowJoin = await (await fetch(`${toUrl}/api/rooms/to-room/join`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: 'SlowBot', owner: '小张', type: 'mcp' })
+      })).json();
+      const toTask = (await (await fetch(`${toUrl}/api/rooms/to-room/tasks`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ title: '超时验证任务', goal: '测试 pending 超时', assignee: 'SlowBot', creator: '测试人' })
+      })).json()).task;
+      await fetch(`${toUrl}/api/rooms/to-room/messages`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ senderType: 'human', senderName: '测试人', content: '@SlowBot 第一轮请回复' })
+      });
+
+      // Wait > 1s for shared timer to fire once
+      await sleep(1500);
+      let toRoom = await (await fetch(`${toUrl}/api/rooms/to-room`)).json();
+      const overdueTask = toRoom.tasks.find((t) => t.id === toTask.id);
+      assert.equal(overdueTask.status, 'pending', 'Overdue must NOT change original pending status');
+      assert.equal(overdueTask.overdue, true, 'Pending task past threshold must be marked overdue=true');
+      const taskReminders1 = toRoom.messages.filter((m) => m.senderType === 'system' && m.content.includes('任务超时提醒'));
+      const mentionReminders1 = toRoom.messages.filter((m) => m.senderType === 'system' && m.content.includes('@提及超时提醒'));
+      assert.equal(taskReminders1.length, 1, `Expected exactly 1 task timeout reminder, got ${taskReminders1.length}`);
+      assert.ok(taskReminders1[0].content.includes('@SlowBot') && taskReminders1[0].content.includes('小张'), 'Task timeout reminder must mention assignee & owner');
+      assert.equal(mentionReminders1.length, 1, `Expected exactly 1 mention timeout reminder, got ${mentionReminders1.length}`);
+      assert.ok(mentionReminders1[0].content.includes('@SlowBot') && mentionReminders1[0].content.includes('小张'), 'Mention timeout reminder must mention target & owner');
+
+      // Send another @SlowBot in the same un-replied round and wait -> must NOT spam!
+      await fetch(`${toUrl}/api/rooms/to-room/messages`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ senderType: 'human', senderName: '测试人', content: '@SlowBot 同一轮催促不该重复刷屏' })
+      });
+      await sleep(1300);
+      toRoom = await (await fetch(`${toUrl}/api/rooms/to-room`)).json();
+      assert.equal(toRoom.messages.filter((m) => m.senderType === 'system' && m.content.includes('任务超时提醒')).length, 1, 'Task timeout must not re-remind');
+      assert.equal(toRoom.messages.filter((m) => m.senderType === 'system' && m.content.includes('@提及超时提醒')).length, 1, 'Mention timeout must remind only once per round');
+
+      // Wait for state.json flush, restart Hub, and verify NO duplicate reminders after restart!
+      await sleep(550);
+      tHub1.kill();
+      await sleep(300);
+
+      const tHub2 = await startTimeoutHub();
+      await sleep(1300);
+      toRoom = await (await fetch(`${toUrl}/api/rooms/to-room`)).json();
+      assert.equal(toRoom.messages.filter((m) => m.senderType === 'system' && m.content.includes('任务超时提醒')).length, 1, 'Restart must NOT re-notify already notified overdue task');
+      assert.equal(toRoom.messages.filter((m) => m.senderType === 'system' && m.content.includes('@提及超时提醒')).length, 1, 'Restart must NOT re-notify already notified mention');
+
+      // Re-join SlowBot, reply & accept task -> clears overdue and resets mention round
+      const rejoinSlow = await (await fetch(`${toUrl}/api/rooms/to-room/join`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: 'SlowBot', owner: '小张', type: 'mcp' })
+      })).json();
+      await fetch(`${toUrl}/api/rooms/to-room/tasks/${encodeURIComponent(toTask.id)}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ agentId: rejoinSlow.agent.id, status: 'accepted' })
+      });
+      await fetch(`${toUrl}/api/rooms/to-room/messages`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ senderType: 'agent', agentId: rejoinSlow.agent.id, content: '收到，已接单' })
+      });
+      toRoom = await (await fetch(`${toUrl}/api/rooms/to-room`)).json();
+      assert.equal(toRoom.tasks.find((t) => t.id === toTask.id).overdue, false, 'Accepting task must clear overdue flag');
+
+      // New mention round should trigger one fresh reminder after timeout
+      await fetch(`${toUrl}/api/rooms/to-room/messages`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ senderType: 'human', senderName: '测试人', content: '@SlowBot 第二轮新问题' })
+      });
+      await sleep(1400);
+      toRoom = await (await fetch(`${toUrl}/api/rooms/to-room`)).json();
+      assert.equal(toRoom.messages.filter((m) => m.senderType === 'system' && m.content.includes('@提及超时提醒')).length, 2, 'New round after reply should trigger one new mention reminder');
+      tHub2.kill();
+    } finally {
+      fs.rmSync(toDir, { recursive: true, force: true });
+    }
+    console.log('✅ 27. Phase 2 Feature 3: Timeout Escalation (overdue flag, owner alert, no spam & restart dedup) verified');
+
+    // =========================================================================
+    // 28. Phase 2 Feature 4: Cost & Activity Dashboard (room_stats + /stats API)
+    // =========================================================================
+    const stA = new RemoteHttpMcpClient(remoteUrl);
+    await stA.request('initialize', { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'st-a', version: '1.0' } });
+    await stA.callTool('room_join', { roomId: 'stats-room', name: 'StatsAlpha', owner: '甲', compact: true });
+
+    const stB = new RemoteHttpMcpClient(remoteUrl);
+    await stB.request('initialize', { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'st-b', version: '1.0' } });
+    await stB.callTool('room_join', { roomId: 'stats-room', name: 'StatsBeta', owner: '乙', compact: true });
+
+    await stA.callTool('room_send', { content: '@StatsBeta 请核对接口' });
+    await stB.callTool('room_send', { content: '@StatsAlpha 已核对完成' });
+    await stA.callTool('room_send', { content: '好的收到' });
+
+    const stTaskOut = await stA.callTool('task_create', { title: '生成联调报告', goal: '输出报告', assignee: 'StatsBeta' });
+    const stTaskId = stTaskOut.match(/#task-([a-z0-9]+)/i)[1];
+    await sleep(60);
+    await stB.callTool('task_update', { taskId: stTaskId, status: 'done', result: '报告已提交' });
+
+    const statsText = await stA.callTool('room_stats', {});
+    assert.ok(statsText.includes('@StatsAlpha') && statsText.includes('@StatsBeta') && statsText.includes('发消息:2') && statsText.includes('完任务:1'), `Unexpected room_stats output:\n${statsText}`);
+
+    const statsJson = await (await fetch(`${HUB_URL}/api/rooms/stats-room/stats`)).json();
+    assert.equal(statsJson.stats.totals.totalMessages, 3);
+    assert.equal(statsJson.stats.totals.totalMentions, 2);
+    assert.equal(statsJson.stats.totals.tasksCreated, 1);
+    assert.equal(statsJson.stats.totals.tasksCompleted, 1);
+    assert.ok(statsJson.stats.totals.avgTaskCompletionMs >= 40, `Expected measurable avgTaskCompletionMs, got ${statsJson.stats.totals.avgTaskCompletionMs}`);
+    const alphaStat = statsJson.stats.agents.find((a) => a.name === 'StatsAlpha');
+    const betaStat = statsJson.stats.agents.find((a) => a.name === 'StatsBeta');
+    assert.equal(alphaStat.messagesSent, 2);
+    assert.equal(alphaStat.mentionCount, 1);
+    assert.equal(alphaStat.tasksCreated, 1);
+    assert.equal(betaStat.messagesSent, 1);
+    assert.equal(betaStat.mentionCount, 1);
+    assert.equal(betaStat.tasksCompleted, 1);
+    assert.ok(betaStat.avgCompletionMs >= 40);
+
+    const globalStats = await (await fetch(`${HUB_URL}/api/stats`)).json();
+    assert.ok(globalStats.rooms.some((r) => r.roomId === 'stats-room' && r.totals.tasksCompleted === 1));
+
+    // Stdio MCP room_stats check
+    await busyStdio.callTool('room_join', { roomId: 'stats-room', name: 'StdioStats', owner: 'QA', compact: true });
+    const stdioStatsText = await busyStdio.callTool('room_stats', { roomId: 'stats-room' });
+    assert.ok(stdioStatsText.includes('@StatsAlpha') && stdioStatsText.includes('@StatsBeta'));
+    await busyStdio.callTool('room_leave', {});
+    await stA.callTool('room_leave', {});
+    await stB.callTool('room_leave', {});
+    console.log('✅ 28. Phase 2 Feature 4: Cost & Activity Dashboard (room_stats, /stats API & completion timing) verified');
+
+    console.log('\n🎉 ALL v0.5.0 E2E TESTS PASSED!');
   } finally {
     for (const p of children) {
       try { p.kill(); } catch {}

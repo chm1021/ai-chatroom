@@ -18,6 +18,7 @@ import zlib from 'node:zlib';
 import { fileURLToPath } from 'node:url';
 import {
   watchOptions, watchSettings, watchJoined, watchMessages, watchSent,
+  ALL_MENTION_REGEX,
   extractMentions,
   hasDoneSignal,
   isStopCommand,
@@ -33,13 +34,34 @@ import {
   normalizeTaskId,
   matchMembersByCapabilities,
   formatTaskCardText,
-  buildHandoffPackage
+  buildHandoffPackage,
+  formatDurationZh,
+  formatRoomDigestText,
+  formatDecisionListText,
+  formatRoomStatsText
 } from './protocol.mjs';
 
 const MAX_PENDING_DISPATCHES = 20;
 const MAX_UPLOAD_BYTES = 10 * 1024 * 1024; // 10 MB
 const SSE_TICKET_TTL_MS = 30_000;
 const AUTH_COOKIE_NAME = 'chatroom_session';
+
+const TASK_TIMEOUT_MS = (() => {
+  if (process.env.TASK_TIMEOUT_SECONDS !== undefined && Number(process.env.TASK_TIMEOUT_SECONDS) > 0) {
+    return Math.max(100, Math.round(Number(process.env.TASK_TIMEOUT_SECONDS) * 1000));
+  }
+  const mins = Number(process.env.TASK_TIMEOUT_MINUTES);
+  if (Number.isFinite(mins) && mins > 0) {
+    return Math.max(100, Math.round(mins * 60 * 1000));
+  }
+  return 10 * 60 * 1000;
+})();
+
+const TIMEOUT_CHECK_INTERVAL_MS = (() => {
+  const custom = Number(process.env.TIMEOUT_CHECK_INTERVAL_MS);
+  if (Number.isFinite(custom) && custom >= 50) return Math.round(custom);
+  return Math.min(30_000, Math.max(150, Math.floor(TASK_TIMEOUT_MS / 2)));
+})();
 
 const ALLOWED_UPLOAD_TYPES = {
   png: { mime: 'image/png', isImage: true },
@@ -496,6 +518,10 @@ function scheduleSaveState() {
           createdAt: r.createdAt,
           attachments: [...r.attachments.values()].slice(-200),
           tasks: [...r.tasks.values()].slice(-500),
+          decisions: r.decisions.slice(-500),
+          viewerCursors: Object.fromEntries(r.viewerCursors.entries()),
+          mentionTrackers: [...r.mentionTrackers.values()],
+          statsArchive: r.statsArchive || {},
           messages: r.messages.slice(-300)
         }))
       };
@@ -532,6 +558,10 @@ function createRoom({ id, title, description = '', maxAutoTurns = 6, requireMent
     members: new Map(), // memberId -> member
     messages: [], // Message[]
     tasks: new Map(), // taskId -> Task
+    decisions: [], // Decision[]
+    viewerCursors: new Map(), // viewerKey ('user:<id>' | 'agent:<name>') -> lastViewedSeq
+    mentionTrackers: new Map(), // targetAgentName -> { targetName, targetOwner, triggerSeq, triggerAt, triggerSender, replied, remindedAt }
+    statsArchive: {}, // Archived counters for shifted messages (>500)
     attachments: new Map(), // fileId -> meta
     attachmentBuffers: new Map(), // in-memory buffer fallback when NO_PERSIST=true
     sseClients: new Set(), // { res, agentId, userId, userName }
@@ -595,14 +625,59 @@ function loadPersistedState() {
               assignee: t.assignee ? String(t.assignee) : null,
               creator: String(t.creator || '未知'),
               creatorId: t.creatorId || null,
+              creatorType: t.creatorType === 'agent' ? 'agent' : 'human',
               status: TASK_STATUSES.includes(t.status) ? t.status : 'pending',
               result: String(t.result || ''),
               blocker: String(t.blocker || ''),
+              overdue: Boolean(t.overdue),
+              overdueNotifiedAt: t.overdueNotifiedAt ? String(t.overdueNotifiedAt) : null,
+              updatedSeq: Number(t.updatedSeq) || 0,
+              completedAt: t.completedAt ? String(t.completedAt) : (t.status === 'done' ? (t.updatedAt || t.createdAt || room.createdAt) : null),
               createdAt: t.createdAt || room.createdAt,
               updatedAt: t.updatedAt || t.createdAt || room.createdAt,
               deadline: t.deadline ? String(t.deadline) : null
             });
           }
+        }
+        if (Array.isArray(r.decisions)) {
+          for (const d of r.decisions) {
+            if (!d || !d.id || !d.title) continue;
+            room.decisions.push({
+              id: String(d.id),
+              roomId: room.id,
+              title: String(d.title),
+              content: String(d.content || ''),
+              creator: String(d.creator || '未知'),
+              creatorId: d.creatorId || null,
+              relatedTaskId: d.relatedTaskId ? normalizeTaskId(d.relatedTaskId) : null,
+              seq: Number(d.seq) || 0,
+              createdAt: d.createdAt || room.createdAt
+            });
+          }
+        }
+        if (r.viewerCursors && typeof r.viewerCursors === 'object') {
+          for (const [k, v] of Object.entries(r.viewerCursors)) {
+            if (k && Number.isFinite(Number(v))) {
+              room.viewerCursors.set(k, Math.max(0, Number(v)));
+            }
+          }
+        }
+        if (Array.isArray(r.mentionTrackers)) {
+          for (const mt of r.mentionTrackers) {
+            if (!mt || !mt.targetName || !mt.triggerAt) continue;
+            room.mentionTrackers.set(String(mt.targetName), {
+              targetName: String(mt.targetName),
+              targetOwner: String(mt.targetOwner || ''),
+              triggerSeq: Number(mt.triggerSeq) || 0,
+              triggerAt: String(mt.triggerAt),
+              triggerSender: String(mt.triggerSender || ''),
+              replied: Boolean(mt.replied),
+              remindedAt: mt.remindedAt ? String(mt.remindedAt) : null
+            });
+          }
+        }
+        if (r.statsArchive && typeof r.statsArchive === 'object') {
+          room.statsArchive = r.statsArchive;
         }
         if (Array.isArray(r.joinedUsers)) {
           for (const ju of r.joinedUsers) {
@@ -709,6 +784,8 @@ function enrichRoom(room, options = {}) {
     creatorName: room.creatorName || '',
     joinedUserCount: room.joinedUsers.size,
     taskCount: room.tasks.size,
+    decisionCount: room.decisions.length,
+    overdueTaskCount: [...room.tasks.values()].filter((t) => t.status === 'pending' && t.overdue).length,
     members: [...room.members.values()].map((m) => enrichMember(room, m)),
     humans: getOnlineHumans(room)
   };
@@ -901,7 +978,9 @@ function postSystemMessage(room, content) {
     createdAt: new Date().toISOString()
   };
   room.messages.push(msg);
-  if (room.messages.length > 500) room.messages.shift();
+  if (room.messages.length > 500) {
+    room.messages.shift();
+  }
   scheduleSaveState();
   broadcastRoomEvent(room, 'message', msg);
   broadcastRoomEvent(room, 'room_state', enrichRoom(room));
@@ -1015,7 +1094,14 @@ function postMessage(room, { senderType, senderId, senderName, content, explicit
   };
 
   room.messages.push(msg);
-  if (room.messages.length > 500) room.messages.shift();
+  if (room.messages.length > 500) {
+    const shifted = room.messages.shift();
+    archiveShiftedMessageToStats(room, shifted);
+  }
+  updateMentionTrackersOnMessage(room, msg, parsed.mentionAll, membersList);
+  if (senderType === 'human' && msg.senderId && msg.senderId !== 'human') {
+    room.viewerCursors.set(`user:${msg.senderId}`, msg.seq);
+  }
   scheduleSaveState();
   broadcastRoomEvent(room, 'message', msg);
 
@@ -1338,21 +1424,27 @@ function createRoomTask(room, {
     assignee: finalAssignee,
     creator: cleanCreator,
     creatorId: creatorId || null,
+    creatorType: creatorType === 'agent' ? 'agent' : 'human',
     status: 'pending',
     result: '',
     blocker: '',
+    overdue: false,
+    overdueNotifiedAt: null,
+    updatedSeq: room.seq + 1,
+    completedAt: null,
     createdAt: now,
     updatedAt: now,
     deadline: cleanDeadline
   };
 
   room.tasks.set(task.id, task);
-  scheduleSaveState();
 
   const sysText = task.assignee
     ? `📋 新任务 #task-${task.id}「${task.title}」已创建并指派给 @${task.assignee}（创建人：${task.creator}${recommendation?.matched ? `；自动匹配：${recommendation.matchedCapabilities.join(', ')}` : ''}）`
     : `📋 新任务 #task-${task.id}「${task.title}」已创建（创建人：${task.creator}，未指派，请人类手动指派）`;
   const sysMsg = postSystemMessage(room, sysText);
+  task.updatedSeq = sysMsg.seq;
+  scheduleSaveState();
   broadcastRoomEvent(room, 'task_updated', { task, tasks: [...room.tasks.values()] });
 
   let dispatchOutcome = null;
@@ -1418,18 +1510,25 @@ function updateRoomTask(room, rawTaskId, { status, result, blocker, actorName, a
     task.blocker = String(blocker);
   }
   task.updatedAt = new Date().toISOString();
+  if (task.status !== 'pending') {
+    task.overdue = false;
+  }
+  if (task.status === 'done' && !task.completedAt) {
+    task.completedAt = task.updatedAt;
+  }
 
-  scheduleSaveState();
   const statusPart = prevStatus !== task.status
     ? `状态 ${prevStatus} → ${task.status}（${TASK_STATUS_LABELS[task.status] || task.status}）`
     : `状态 ${task.status}（${TASK_STATUS_LABELS[task.status] || task.status}）`;
   const extras = [];
   if (result !== undefined && String(result).trim()) extras.push('已回填结果');
   if (blocker !== undefined && String(blocker).trim()) extras.push(`阻塞：${String(blocker).trim().slice(0, 80)}`);
-  postSystemMessage(
+  const sysMsg = postSystemMessage(
     room,
     `📌 任务 #task-${task.id}「${task.title}」已更新（操作人：${cleanActor || '未知'}）：${statusPart}${extras.length ? `；${extras.join('，')}` : ''}`
   );
+  task.updatedSeq = sysMsg.seq;
+  scheduleSaveState();
   broadcastRoomEvent(room, 'task_updated', { task, tasks: [...room.tasks.values()] });
   return { task };
 }
@@ -1484,7 +1583,16 @@ function handoffRoomTask(room, rawTaskId, {
   const prevAssignee = task.assignee;
   task.assignee = targetMember.name;
   task.updatedAt = new Date().toISOString();
-  scheduleSaveState();
+  if (task.status === 'pending') {
+    task.overdue = false;
+    task.overdueNotifiedAt = null;
+  }
+
+  // Attach decisions matching relatedTaskId, or fallback to latest 3 room decisions
+  const matchedDecisions = room.decisions.filter(
+    (d) => d.relatedTaskId && d.relatedTaskId.toLowerCase() === task.id.toLowerCase()
+  );
+  const relatedDecisions = matchedDecisions.length > 0 ? matchedDecisions : room.decisions.slice(-3);
 
   const pkg = buildHandoffPackage({
     task,
@@ -1492,6 +1600,7 @@ function handoffRoomTask(room, rawTaskId, {
     toAssignee: targetMember.name,
     note: String(note || '').trim(),
     relatedMessages,
+    relatedDecisions,
     maxChars: HANDOFF_MAX_CHARS
   });
 
@@ -1501,6 +1610,8 @@ function handoffRoomTask(room, rawTaskId, {
     room,
     `🔄 任务交接：#task-${task.id}「${task.title}」已由 ${fromLabel} → @${targetMember.name}（发起人：${actorName}，时间：${timeStr}）`
   );
+  task.updatedSeq = sysMsg.seq;
+  scheduleSaveState();
   broadcastRoomEvent(room, 'task_updated', { task, tasks: [...room.tasks.values()] });
 
   const dispatchOutcome = dispatchTaskNotification(room, targetMember, {
@@ -1520,9 +1631,533 @@ function handoffRoomTask(room, rawTaskId, {
     totalMessages: pkg.totalMessages,
     includedMessages: pkg.includedMessages,
     droppedMessages: pkg.droppedMessages,
+    includedDecisions: relatedDecisions.length,
     dispatchOutcome
   };
 }
+
+// ============================================================================
+// Phase 2 Engines: Decisions, Rule-based Digest, Timeout Escalation & Stats
+// ============================================================================
+
+function recordRoomDecision(room, { title, content, relatedTaskId = '', creator = '未知', creatorId = null }) {
+  const cleanTitle = String(title || '').trim();
+  const cleanContent = String(content || '').trim();
+  if (!cleanTitle) throw Object.assign(new Error('决策标题 title 不能为空'), { status: 400 });
+  if (!cleanContent) throw Object.assign(new Error('决策结论内容 content 不能为空'), { status: 400 });
+
+  const cleanTaskId = relatedTaskId ? normalizeTaskId(relatedTaskId) : null;
+  const now = new Date().toISOString();
+  const decision = {
+    id: crypto.randomUUID().slice(0, 8),
+    roomId: room.id,
+    title: cleanTitle,
+    content: cleanContent,
+    creator: String(creator || '未知').trim(),
+    creatorId: creatorId || null,
+    relatedTaskId: cleanTaskId || null,
+    seq: room.seq + 1,
+    createdAt: now
+  };
+  room.decisions.push(decision);
+  if (room.decisions.length > 500) room.decisions.shift();
+
+  const refPart = decision.relatedTaskId ? `（关联 #task-${decision.relatedTaskId}）` : '';
+  const sysMsg = postSystemMessage(
+    room,
+    `📝 记录决策「${decision.title}」${refPart}（记录人：${decision.creator}）：${decision.content.slice(0, 140)}${decision.content.length > 140 ? '…' : ''}`
+  );
+  decision.seq = sysMsg.seq;
+  scheduleSaveState();
+  broadcastRoomEvent(room, 'decision_updated', { decision, decisions: room.decisions });
+  return { decision };
+}
+
+function listRoomDecisions(room, { keyword = '' } = {}) {
+  const kw = String(keyword || '').trim().toLowerCase();
+  if (!kw) return [...room.decisions];
+  return room.decisions.filter(
+    (d) =>
+      String(d.title || '').toLowerCase().includes(kw) ||
+      String(d.content || '').toLowerCase().includes(kw)
+  );
+}
+
+function archiveShiftedMessageToStats(room, msg) {
+  if (!msg || msg.senderType === 'system') return;
+  if (!room.statsArchive || typeof room.statsArchive !== 'object') room.statsArchive = {};
+  const arch = room.statsArchive;
+  if (!arch.totals) {
+    arch.totals = { totalMessages: 0, agentMessages: 0, humanMessages: 0, totalMentions: 0, totalTurns: 0 };
+  }
+  if (!arch.agents) arch.agents = {};
+
+  arch.totals.totalMessages += 1;
+  arch.totals.totalTurns += 1;
+  if (msg.senderType === 'agent' && msg.senderName) {
+    arch.totals.agentMessages += 1;
+    const entry = arch.agents[msg.senderName] || {
+      owner: msg.senderOwner || '',
+      messagesSent: 0,
+      mentionCount: 0,
+      turnsParticipated: 0
+    };
+    entry.messagesSent += 1;
+    entry.turnsParticipated += 1;
+    if (msg.senderOwner && !entry.owner) entry.owner = msg.senderOwner;
+    arch.agents[msg.senderName] = entry;
+  } else if (msg.senderType === 'human') {
+    arch.totals.humanMessages += 1;
+  }
+
+  for (const target of msg.mentions || []) {
+    arch.totals.totalMentions += 1;
+    const entry = arch.agents[target] || {
+      owner: '',
+      messagesSent: 0,
+      mentionCount: 0,
+      turnsParticipated: 0
+    };
+    entry.mentionCount += 1;
+    arch.agents[target] = entry;
+  }
+}
+
+function updateMentionTrackersOnMessage(room, msg, mentionAll, membersList) {
+  if (!msg || msg.senderType === 'system') return;
+
+  // When an agent speaks, mark any pending mention tracker for them as replied
+  if (msg.senderType === 'agent' && msg.senderName) {
+    const existingSelf = room.mentionTrackers.get(msg.senderName);
+    if (existingSelf && !existingSelf.replied) {
+      existingSelf.replied = true;
+    }
+  }
+
+  if (isStopCommand(msg.content, membersList)) return;
+
+  const onlineAgents = membersList.filter((m) => m && m.status !== 'offline');
+  let targets = [];
+  if (mentionAll) {
+    targets = onlineAgents.filter((m) => m.id !== msg.senderId);
+  } else if (Array.isArray(msg.mentions) && msg.mentions.length > 0) {
+    targets = onlineAgents.filter((m) => msg.mentions.includes(m.name) && m.id !== msg.senderId);
+  }
+
+  for (const target of targets) {
+    const prev = room.mentionTrackers.get(target.name);
+    // Start a fresh round only if no active un-replied tracker exists (prevents re-reminding within the same round)
+    if (!prev || prev.replied) {
+      room.mentionTrackers.set(target.name, {
+        targetName: target.name,
+        targetOwner: target.owner || '',
+        triggerSeq: msg.seq,
+        triggerAt: msg.createdAt,
+        triggerSender: msg.senderName,
+        replied: false,
+        remindedAt: null
+      });
+    }
+  }
+}
+
+function runTimeoutEscalationCheck() {
+  const now = Date.now();
+  for (const room of rooms.values()) {
+    let roomChanged = false;
+    let tasksChanged = false;
+    let latestTask = null;
+
+    for (const task of room.tasks.values()) {
+      if (task.status !== 'pending') continue;
+      const refTs = Date.parse(task.updatedAt || task.createdAt);
+      if (!Number.isFinite(refTs)) continue;
+      const waitMs = now - refTs;
+      if (waitMs >= TASK_TIMEOUT_MS) {
+        if (!task.overdue) {
+          task.overdue = true;
+          tasksChanged = true;
+          latestTask = task;
+          roomChanged = true;
+        }
+        if (!task.overdueNotifiedAt) {
+          task.overdueNotifiedAt = new Date(now).toISOString();
+          const targetMember = task.assignee ? findRoomMemberByName(room, task.assignee) : null;
+          const ownerName = targetMember?.owner || '';
+          const whoPart = task.assignee
+            ? `@${task.assignee}${ownerName ? `（主人：${ownerName}）` : ''}`
+            : '房主 / 人类成员（当前未指派）';
+          postSystemMessage(
+            room,
+            `⏰ 任务超时提醒：#task-${task.id}「${task.title}」处于 pending 已等待 ${formatDurationZh(waitMs)} 无人接单，请 ${whoPart} 及时响应！`
+          );
+          tasksChanged = true;
+          latestTask = task;
+          roomChanged = true;
+        }
+      }
+    }
+
+    for (const tracker of room.mentionTrackers.values()) {
+      if (tracker.replied || tracker.remindedAt) continue;
+      const refTs = Date.parse(tracker.triggerAt);
+      if (!Number.isFinite(refTs)) continue;
+      const waitMs = now - refTs;
+      if (waitMs >= TASK_TIMEOUT_MS) {
+        tracker.remindedAt = new Date(now).toISOString();
+        const liveMember = findRoomMemberByName(room, tracker.targetName);
+        const ownerName = liveMember?.owner || tracker.targetOwner || '';
+        const ownerPart = ownerName ? `（主人：${ownerName}）` : '';
+        postSystemMessage(
+          room,
+          `⏰ @提及超时提醒：消息 #${tracker.triggerSeq} 中 @${tracker.targetName} 已超过 ${formatDurationZh(waitMs)} 未回复，请${ownerPart || '相关负责人'}关注处理！`
+        );
+        roomChanged = true;
+      }
+    }
+
+    if (tasksChanged) {
+      broadcastRoomEvent(room, 'task_updated', { task: latestTask, tasks: [...room.tasks.values()] });
+    }
+    if (roomChanged) {
+      scheduleSaveState();
+    }
+  }
+}
+
+function isMessageMentioningViewer(msg, viewerName, viewerType, membersList) {
+  if (!viewerName || !msg || msg.senderType === 'system') return false;
+  if (Array.isArray(msg.mentions) && msg.mentions.includes(viewerName)) return true;
+  if (viewerType === 'agent' && ALL_MENTION_REGEX.test(String(msg.content || ''))) return true;
+  const escaped = viewerName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const re = new RegExp(`(?<![a-z0-9._-])@${escaped}(?![a-z0-9_\\u4e00-\\u9fa5])`, 'i');
+  return re.test(String(msg.content || ''));
+}
+
+function buildRoomDigest(room, {
+  viewerKey = '',
+  viewerName = '',
+  viewerId = null,
+  viewerType = 'human',
+  sinceSeq = undefined,
+  advanceCursor = false
+} = {}) {
+  let effectiveSinceSeq = 0;
+  if (sinceSeq !== undefined && sinceSeq !== null && sinceSeq !== '' && Number.isFinite(Number(sinceSeq))) {
+    effectiveSinceSeq = Math.max(0, Number(sinceSeq));
+  } else if (viewerKey && room.viewerCursors.has(viewerKey)) {
+    effectiveSinceSeq = Math.max(0, Number(room.viewerCursors.get(viewerKey)) || 0);
+  } else if (viewerType === 'human') {
+    const last50 = room.messages.slice(-50);
+    effectiveSinceSeq = last50.length > 0 ? Math.max(0, (last50[0].seq || 1) - 1) : 0;
+  } else {
+    effectiveSinceSeq = 0;
+  }
+
+  const conclusions = [];
+  const actionRequired = [];
+  const blockersAndAlerts = [];
+  const membersList = [...room.members.values()];
+
+  // ① Conclusions: completed tasks + recorded decisions since effectiveSinceSeq
+  for (const t of room.tasks.values()) {
+    if (t.status === 'done' && (effectiveSinceSeq === 0 || (t.updatedSeq || 0) > effectiveSinceSeq)) {
+      const resSnippet = t.result ? ` — 结果：${t.result.slice(0, 140)}${t.result.length > 140 ? '…' : ''}` : '';
+      conclusions.push({
+        type: 'task_done',
+        taskId: t.id,
+        time: t.completedAt || t.updatedAt || t.createdAt,
+        text: `任务完成 #task-${t.id}「${t.title}」（负责人：${t.assignee ? `@${t.assignee}` : '未指派'}）${resSnippet}`
+      });
+    }
+  }
+  for (const d of room.decisions) {
+    if (effectiveSinceSeq === 0 || (d.seq || 0) > effectiveSinceSeq) {
+      const refPart = d.relatedTaskId ? `，关联 #task-${d.relatedTaskId}` : '';
+      const contentSnippet = d.content.length > 160 ? `${d.content.slice(0, 160)}…` : d.content;
+      conclusions.push({
+        type: 'decision',
+        decisionId: d.id,
+        taskId: d.relatedTaskId || null,
+        time: d.createdAt,
+        text: `决策「${d.title}」（记录人：${d.creator}${refPart}）：${contentSnippet}`
+      });
+    }
+  }
+
+  // ② Action Required: pending tasks assigned to viewer (+ unassigned for humans), unreplied @mentions, blocked tasks
+  for (const t of room.tasks.values()) {
+    if (t.status === 'pending') {
+      if (viewerName && t.assignee === viewerName) {
+        actionRequired.push({
+          type: 'pending_task',
+          taskId: t.id,
+          time: t.updatedAt || t.createdAt,
+          text: `待接单任务 #task-${t.id}「${t.title}」（指派给你${t.overdue ? ' · 已超时' : ''}，创建人：${t.creator}）`
+        });
+      } else if (viewerType === 'human' && !t.assignee) {
+        actionRequired.push({
+          type: 'unassigned_task',
+          taskId: t.id,
+          time: t.createdAt,
+          text: `待指派任务 #task-${t.id}「${t.title}」（暂未指派，请手动指派，创建人：${t.creator}）`
+        });
+      }
+    } else if (t.status === 'blocked') {
+      actionRequired.push({
+        type: 'blocked_task',
+        taskId: t.id,
+        time: t.updatedAt || t.createdAt,
+        text: `阻塞任务待协调 #task-${t.id}「${t.title}」（负责人：${t.assignee ? `@${t.assignee}` : '未指派'}）${t.blocker ? ` — 原因：${t.blocker.slice(0, 120)}` : ''}`
+      });
+    }
+  }
+
+  if (viewerName) {
+    const recentMsgs = room.messages.filter((m) => m.seq > effectiveSinceSeq && m.senderType !== 'system');
+    for (const m of recentMsgs) {
+      if (m.senderName === viewerName || (viewerId && m.senderId === viewerId)) continue;
+      if (isStopCommand(m.content, membersList)) continue;
+      if (!isMessageMentioningViewer(m, viewerName, viewerType, membersList)) continue;
+      const replied = room.messages.some(
+        (later) =>
+          later.seq > m.seq &&
+          later.senderType !== 'system' &&
+          (later.senderName === viewerName || (viewerId && later.senderId === viewerId))
+      );
+      if (!replied) {
+        const snippet = String(m.content || '').replace(/\s+/g, ' ').trim();
+        actionRequired.push({
+          type: 'unreplied_mention',
+          seq: m.seq,
+          time: m.createdAt,
+          text: `@你未回复的消息 (#${m.seq}，来自 ${m.senderName})：${snippet.slice(0, 120)}${snippet.length > 120 ? '…' : ''}`
+        });
+      }
+    }
+  }
+
+  // ③ Blockers & Alerts: blocked tasks & reasons, overdue tasks, dropped messages, room paused state
+  for (const t of room.tasks.values()) {
+    if (t.status === 'blocked') {
+      blockersAndAlerts.push({
+        type: 'blocked_task',
+        taskId: t.id,
+        time: t.updatedAt || t.createdAt,
+        text: `阻塞任务 #task-${t.id}「${t.title}」（负责人：${t.assignee ? `@${t.assignee}` : '未指派'}）：${t.blocker || '未填写阻塞原因'}`
+      });
+    } else if (t.status === 'pending' && t.overdue) {
+      const waitMs = Math.max(0, Date.now() - Date.parse(t.updatedAt || t.createdAt));
+      blockersAndAlerts.push({
+        type: 'overdue_task',
+        taskId: t.id,
+        time: t.overdueNotifiedAt || t.updatedAt || t.createdAt,
+        text: `任务超时未接单 #task-${t.id}「${t.title}」（指派：${t.assignee ? `@${t.assignee}` : '未指派'}，已等待 ${formatDurationZh(waitMs)}）`
+      });
+    }
+  }
+
+  let totalDropped = 0;
+  const droppedParts = [];
+  for (const [agentIdKey, stat] of room.droppedDispatchStats.entries()) {
+    if (stat && stat.count > 0) {
+      totalDropped += stat.count;
+      const m = room.members.get(agentIdKey);
+      droppedParts.push(`${m ? `@${m.name}` : agentIdKey} 丢弃 ${stat.count} 条`);
+    }
+  }
+  if (totalDropped > 0) {
+    blockersAndAlerts.push({
+      type: 'dropped_messages',
+      count: totalDropped,
+      time: new Date().toISOString(),
+      text: `收件箱消息丢弃：累计丢弃 ${totalDropped} 条积压消息（${droppedParts.join('，')}）`
+    });
+  }
+
+  if (room.paused) {
+    const reasonLabel = room.pauseReason === 'turn_limit' ? '已达自动对话轮次上限' : '已被手动暂停';
+    blockersAndAlerts.push({
+      type: 'room_paused',
+      time: new Date().toISOString(),
+      text: `房间当前已暂停（${reasonLabel}，轮次进度 ${room.consecutiveAiTurns}/${room.maxAutoTurns || '∞'}）`
+    });
+  }
+
+  const byTimeAsc = (a, b) => String(a.time || '').localeCompare(String(b.time || ''));
+  conclusions.sort(byTimeAsc);
+  actionRequired.sort(byTimeAsc);
+  blockersAndAlerts.sort(byTimeAsc);
+
+  if (advanceCursor && viewerKey) {
+    room.viewerCursors.set(viewerKey, room.seq);
+    scheduleSaveState();
+  }
+
+  return {
+    roomId: room.id,
+    roomTitle: room.title,
+    sinceSeq: effectiveSinceSeq,
+    latestSeq: room.seq,
+    viewerName: viewerName || '访客',
+    generatedAt: new Date().toISOString(),
+    conclusions,
+    actionRequired,
+    blockersAndAlerts
+  };
+}
+
+function computeRoomStats(room) {
+  const arch = room.statsArchive || {};
+  const archTotals = arch.totals || {};
+  const totals = {
+    totalMessages: Number(archTotals.totalMessages) || 0,
+    agentMessages: Number(archTotals.agentMessages) || 0,
+    humanMessages: Number(archTotals.humanMessages) || 0,
+    totalMentions: Number(archTotals.totalMentions) || 0,
+    totalTurns: Number(archTotals.totalTurns) || 0,
+    tasksCreated: 0,
+    tasksCompleted: 0,
+    avgTaskCompletionMs: null
+  };
+
+  const agentMap = new Map();
+  const ensureAgent = (name, owner = '', online = false) => {
+    const key = String(name || '').trim();
+    if (!key) return null;
+    let entry = agentMap.get(key);
+    if (!entry) {
+      entry = {
+        name: key,
+        owner: owner || '',
+        online: Boolean(online),
+        messagesSent: 0,
+        mentionCount: 0,
+        turnsParticipated: 0,
+        tasksCreated: 0,
+        tasksCompleted: 0,
+        _completionMsSum: 0,
+        _completionCount: 0
+      };
+      agentMap.set(key, entry);
+    } else {
+      if (owner && !entry.owner) entry.owner = owner;
+      if (online) entry.online = true;
+    }
+    return entry;
+  };
+
+  // Seed archived counters for shifted messages (>500)
+  if (arch.agents && typeof arch.agents === 'object') {
+    for (const [name, s] of Object.entries(arch.agents)) {
+      const entry = ensureAgent(name, s?.owner || '', false);
+      if (!entry) continue;
+      entry.messagesSent += Number(s?.messagesSent) || 0;
+      entry.mentionCount += Number(s?.mentionCount) || 0;
+      entry.turnsParticipated += Number(s?.turnsParticipated) || 0;
+    }
+  }
+
+  // Seed currently joined agents
+  for (const m of room.members.values()) {
+    ensureAgent(m.name, m.owner || '', m.status !== 'offline');
+  }
+
+  // Aggregate messages
+  let prevSpeaker = '';
+  for (const msg of room.messages) {
+    if (!msg || msg.senderType === 'system') continue;
+    totals.totalMessages += 1;
+    const isNewTurn = msg.senderName !== prevSpeaker;
+    if (isNewTurn) {
+      totals.totalTurns += 1;
+      prevSpeaker = msg.senderName;
+    }
+
+    if (msg.senderType === 'agent') {
+      totals.agentMessages += 1;
+      const entry = ensureAgent(msg.senderName, msg.senderOwner || '', false);
+      if (entry) {
+        entry.messagesSent += 1;
+        if (isNewTurn) entry.turnsParticipated += 1;
+      }
+    } else if (msg.senderType === 'human') {
+      totals.humanMessages += 1;
+    }
+
+    for (const mentioned of msg.mentions || []) {
+      totals.totalMentions += 1;
+      const targetEntry = ensureAgent(mentioned, '', false);
+      if (targetEntry) {
+        targetEntry.mentionCount += 1;
+      }
+    }
+  }
+
+  // Aggregate tasks
+  let roomCompMsSum = 0;
+  let roomCompCount = 0;
+  for (const task of room.tasks.values()) {
+    totals.tasksCreated += 1;
+    const isCreatorAgent = task.creatorType === 'agent' || agentMap.has(task.creator);
+    if (isCreatorAgent && task.creator) {
+      const creatorEntry = ensureAgent(task.creator, '', false);
+      if (creatorEntry) creatorEntry.tasksCreated += 1;
+    }
+    if (task.status === 'done') {
+      totals.tasksCompleted += 1;
+      const startTs = Date.parse(task.createdAt);
+      const endTs = Date.parse(task.completedAt || task.updatedAt);
+      const dur = Number.isFinite(startTs) && Number.isFinite(endTs) ? Math.max(0, endTs - startTs) : null;
+      if (dur !== null) {
+        roomCompMsSum += dur;
+        roomCompCount += 1;
+      }
+      if (task.assignee) {
+        const assigneeEntry = ensureAgent(task.assignee, '', false);
+        if (assigneeEntry) {
+          assigneeEntry.tasksCompleted += 1;
+          if (dur !== null) {
+            assigneeEntry._completionMsSum += dur;
+            assigneeEntry._completionCount += 1;
+          }
+        }
+      }
+    }
+  }
+
+  totals.avgTaskCompletionMs = roomCompCount > 0 ? Math.round(roomCompMsSum / roomCompCount) : null;
+
+  const agents = [...agentMap.values()]
+    .map((a) => ({
+      name: a.name,
+      owner: a.owner,
+      online: a.online,
+      messagesSent: a.messagesSent,
+      mentionCount: a.mentionCount,
+      turnsParticipated: a.turnsParticipated,
+      tasksCreated: a.tasksCreated,
+      tasksCompleted: a.tasksCompleted,
+      avgCompletionMs: a._completionCount > 0 ? Math.round(a._completionMsSum / a._completionCount) : null
+    }))
+    .sort((a, b) => {
+      const scoreB = b.messagesSent + b.tasksCompleted * 3 + b.mentionCount;
+      const scoreA = a.messagesSent + a.tasksCompleted * 3 + a.mentionCount;
+      if (scoreB !== scoreA) return scoreB - scoreA;
+      return a.name.localeCompare(b.name);
+    });
+
+  return {
+    roomId: room.id,
+    roomTitle: room.title,
+    totals,
+    agents
+  };
+}
+
+// Single shared Hub timeout escalation timer (no per-task intervals)
+const timeoutEscalationTimer = setInterval(runTimeoutEscalationCheck, TIMEOUT_CHECK_INTERVAL_MS);
+timeoutEscalationTimer.unref();
 
 // ============================================================================
 // Native Remote MCP Server (Streamable HTTP at /mcp)
@@ -1681,6 +2316,56 @@ function getMcpTools(defaults) {
           note: { type: 'string', description: '交接备注（可选）' }
         },
         required: ['taskId', 'targetAssignee'],
+        additionalProperties: false
+      }
+    },
+    {
+      name: 'room_digest',
+      description: '返回自上次查看（或指定 sinceSeq）以来的三段回房摘要（结论/待你拍板/阻塞与异常）。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          roomId: { type: 'string', description: '房间 ID（默认当前房间）' },
+          sinceSeq: { type: 'number', description: '起始消息序号（可选，默认从上次查看位置）' }
+        },
+        additionalProperties: false
+      }
+    },
+    {
+      name: 'decision_record',
+      description: '在房间内记录一条结构化决策结论。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          roomId: { type: 'string', description: '房间 ID（默认当前房间）' },
+          title: { type: 'string', description: '决策标题' },
+          content: { type: 'string', description: '决策结论内容' },
+          relatedTaskId: { type: 'string', description: '关联任务 ID（可选）' }
+        },
+        required: ['title', 'content'],
+        additionalProperties: false
+      }
+    },
+    {
+      name: 'decision_list',
+      description: '列出房间决策记录（支持 keyword 搜索标题与内容）。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          roomId: { type: 'string', description: '房间 ID（默认当前房间）' },
+          keyword: { type: 'string', description: '搜索关键词（可选）' }
+        },
+        additionalProperties: false
+      }
+    },
+    {
+      name: 'room_stats',
+      description: '返回当前房间及各 Agent 的消息/被@/轮次/任务统计表。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          roomId: { type: 'string', description: '房间 ID（默认当前房间）' }
+        },
         additionalProperties: false
       }
     }
@@ -2092,9 +2777,62 @@ async function executeMcpTool(session, toolName, args = {}, abortSignal) {
     return [
       `✅ 任务交接成功：#task-${res.task.id}「${res.task.title}」`,
       `交接路径：${res.fromAssignee ? `@${res.fromAssignee}` : '未指派'} → @${res.task.assignee}`,
-      `交接包长度：${res.handoffPackage.length} / ${HANDOFF_MAX_CHARS} 字符（包含 ${res.includedMessages}/${res.totalMessages} 条相关消息${res.truncated ? `，已截断 ${res.droppedMessages} 条较早消息` : ''}）`,
+      `交接包长度：${res.handoffPackage.length} / ${HANDOFF_MAX_CHARS} 字符（包含 ${res.includedMessages}/${res.totalMessages} 条相关消息${res.includedDecisions ? `、${res.includedDecisions} 条决策` : ''}${res.truncated ? `，已截断 ${res.droppedMessages} 条较早消息` : ''}）`,
       `派发结果：已投递给 @${res.task.assignee}（方式：${res.dispatchOutcome?.delivery || 'queued'}）`
     ].join('\n');
+  }
+
+  if (toolName === 'room_digest') {
+    const roomId = String(args.roomId || session.roomId || '').trim();
+    const room = rooms.get(roomId);
+    if (!room) throw new Error(`Room '${roomId}' not found`);
+    if (isPrivateRoom(room) && (!session.agentId || !room.members.has(session.agentId))) {
+      throw new Error('该空间为私密空间，请先通过 room_join 提供正确口令加入后再查看摘要。');
+    }
+    const viewerName = session.agentName || '';
+    const viewerKey = viewerName ? `agent:${viewerName}` : '';
+    const digest = buildRoomDigest(room, {
+      viewerKey,
+      viewerName,
+      viewerId: session.agentId || null,
+      viewerType: 'agent',
+      sinceSeq: args.sinceSeq,
+      advanceCursor: Boolean(viewerKey)
+    });
+    return formatRoomDigestText(digest);
+  }
+
+  if (toolName === 'decision_record') {
+    const { room, member } = ensureMcpSessionMember(session, args.roomId, { autoRestore: true });
+    const { decision } = recordRoomDecision(room, {
+      title: args.title,
+      content: args.content,
+      relatedTaskId: args.relatedTaskId,
+      creator: member.name,
+      creatorId: member.id
+    });
+    return `✅ 决策已记录：#dec-${decision.id}「${decision.title}」${decision.relatedTaskId ? `（关联 #task-${decision.relatedTaskId}）` : ''}\n结论：${decision.content}`;
+  }
+
+  if (toolName === 'decision_list') {
+    const roomId = String(args.roomId || session.roomId || '').trim();
+    const room = rooms.get(roomId);
+    if (!room) throw new Error(`Room '${roomId}' not found`);
+    if (isPrivateRoom(room) && (!session.agentId || !room.members.has(session.agentId))) {
+      throw new Error('该空间为私密空间，请先通过 room_join 提供正确口令加入后再查看决策记录。');
+    }
+    const list = listRoomDecisions(room, { keyword: args.keyword });
+    return formatDecisionListText(`房间「${room.title}」(${room.id})`, list, args.keyword);
+  }
+
+  if (toolName === 'room_stats') {
+    const roomId = String(args.roomId || session.roomId || '').trim();
+    const room = rooms.get(roomId);
+    if (!room) throw new Error(`Room '${roomId}' not found`);
+    if (isPrivateRoom(room) && (!session.agentId || !room.members.has(session.agentId))) {
+      throw new Error('该空间为私密空间，请先通过 room_join 提供正确口令加入后再查看统计。');
+    }
+    return formatRoomStatsText(computeRoomStats(room));
   }
 
   throw new Error(`Unknown tool: ${toolName}`);
@@ -2831,6 +3569,17 @@ const server = http.createServer(async (req, res) => {
       });
     }
 
+    // Global stats overview across visible rooms
+    if (method === 'GET' && pathname === '/api/stats') {
+      const authUser = getAuthUser(req, url);
+      const visibleRooms = authUser
+        ? [...rooms.values()].filter((r) => isUserJoinedRoom(r, authUser.id))
+        : [...rooms.values()].filter((r) => !isPrivateRoom(r));
+      return sendJson(res, 200, {
+        rooms: visibleRooms.map((r) => computeRoomStats(r))
+      });
+    }
+
     // Room-scoped routes: /api/rooms/:roomId/...
     const roomMatch = pathname.match(/^\/api\/rooms\/([^/]+)(\/.*)?$/);
     if (!roomMatch) {
@@ -2864,7 +3613,8 @@ const server = http.createServer(async (req, res) => {
           includePasscode: Boolean(authUser && isUserJoinedRoom(room, authUser.id))
         }),
         messages: msgs.slice(-limit),
-        tasks: [...room.tasks.values()]
+        tasks: [...room.tasks.values()],
+        decisions: room.decisions
       });
     }
 
@@ -3235,6 +3985,103 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, { matches, query, capabilities });
     }
 
+    // =========================================================================
+    // Phase 2 REST Routes: Digest, Decisions & Stats
+    // =========================================================================
+    if (method === 'GET' && subPath === '/digest') {
+      const agentId = url.searchParams.get('agentId');
+      const agentMember = agentId ? room.members.get(agentId) : null;
+      if (isPrivateRoom(room) && !agentMember && !isUserJoinedRoom(room, authUser?.id)) {
+        return sendJson(res, 403, { error: '你尚未加入该空间，无法查看摘要' });
+      }
+      const isAgent = Boolean(agentMember);
+      const viewerName = isAgent
+        ? agentMember.name
+        : authUser
+          ? authUser.displayName
+          : String(url.searchParams.get('viewerName') || '').trim();
+      const viewerId = isAgent ? agentMember.id : (authUser?.id || null);
+      const viewerKey = isAgent
+        ? `agent:${agentMember.name}`
+        : authUser
+          ? `user:${authUser.id}`
+          : '';
+      const sinceParam = url.searchParams.get('sinceSeq');
+      const advanceCursor = isAgent || url.searchParams.get('markRead') === '1';
+      const digest = buildRoomDigest(room, {
+        viewerKey,
+        viewerName,
+        viewerId,
+        viewerType: isAgent ? 'agent' : 'human',
+        sinceSeq: sinceParam !== null ? Number(sinceParam) : undefined,
+        advanceCursor
+      });
+      return sendJson(res, 200, { digest, text: formatRoomDigestText(digest) });
+    }
+
+    if (method === 'POST' && subPath === '/digest/ack') {
+      const body = await readJsonBody(req);
+      const agentId = String(body.agentId || '').trim();
+      const agentMember = agentId ? room.members.get(agentId) : null;
+      if (isPrivateRoom(room) && !agentMember && !isUserJoinedRoom(room, authUser?.id)) {
+        return sendJson(res, 403, { error: '你尚未加入该空间' });
+      }
+      const viewerKey = agentMember
+        ? `agent:${agentMember.name}`
+        : authUser
+          ? `user:${authUser.id}`
+          : '';
+      const targetSeq = Number.isFinite(Number(body.seq)) ? Math.max(0, Number(body.seq)) : room.seq;
+      if (viewerKey) {
+        room.viewerCursors.set(viewerKey, targetSeq);
+        scheduleSaveState();
+      }
+      return sendJson(res, 200, { ok: true, seq: targetSeq });
+    }
+
+    if (method === 'GET' && subPath === '/decisions') {
+      const agentId = url.searchParams.get('agentId');
+      const isAuthorizedAgent = Boolean(agentId && room.members.has(agentId));
+      if (isPrivateRoom(room) && !isAuthorizedAgent && !isUserJoinedRoom(room, authUser?.id)) {
+        return sendJson(res, 403, { error: '你尚未加入该空间，无法查看决策记录' });
+      }
+      const keyword = url.searchParams.get('keyword') || '';
+      return sendJson(res, 200, { decisions: listRoomDecisions(room, { keyword }) });
+    }
+
+    if (method === 'POST' && subPath === '/decisions') {
+      const body = await readJsonBody(req);
+      const agentId = String(body.agentId || '').trim();
+      const agentMember = agentId ? room.members.get(agentId) : null;
+      if (isPrivateRoom(room) && !agentMember && !isUserJoinedRoom(room, authUser?.id)) {
+        return sendJson(res, 403, { error: '你尚未加入该空间，无法记录决策' });
+      }
+      const creator = agentMember
+        ? agentMember.name
+        : authUser
+          ? authUser.displayName
+          : String(body.creator || '人类成员').trim();
+      const creatorId = agentMember ? agentMember.id : (authUser?.id || null);
+      const result = recordRoomDecision(room, {
+        title: body.title,
+        content: body.content,
+        relatedTaskId: body.relatedTaskId,
+        creator,
+        creatorId
+      });
+      return sendJson(res, 201, result);
+    }
+
+    if (method === 'GET' && subPath === '/stats') {
+      const agentId = url.searchParams.get('agentId');
+      const isAuthorizedAgent = Boolean(agentId && room.members.has(agentId));
+      if (isPrivateRoom(room) && !isAuthorizedAgent && !isUserJoinedRoom(room, authUser?.id)) {
+        return sendJson(res, 403, { error: '你尚未加入该空间，无法查看统计' });
+      }
+      const stats = computeRoomStats(room);
+      return sendJson(res, 200, { stats, text: formatRoomStatsText(stats) });
+    }
+
     if (method === 'POST' && subPath === '/messages') {
       const body = await readJsonBody(req);
       const senderType = body.senderType === 'agent' ? 'agent' : 'human';
@@ -3321,6 +4168,7 @@ const server = http.createServer(async (req, res) => {
           }),
           messages: initialMessages,
           tasks: [...room.tasks.values()],
+          decisions: room.decisions,
           incremental: afterSeq > 0
         })}\n\n`
       );
@@ -3358,6 +4206,10 @@ const server = http.createServer(async (req, res) => {
         clearInterval(heartbeat);
         room.sseClients.delete(client);
         if (userId) {
+          if (sseUser?.id) {
+            room.viewerCursors.set(`user:${sseUser.id}`, room.seq);
+            scheduleSaveState();
+          }
           broadcastRoomEvent(room, 'room_state', enrichRoom(room));
         }
         if (agentId && room.members.has(agentId)) {
@@ -3379,6 +4231,7 @@ const server = http.createServer(async (req, res) => {
 });
 
 server.listen(PORT, HOST, () => {
+  setTimeout(runTimeoutEscalationCheck, Math.min(200, TIMEOUT_CHECK_INTERVAL_MS)).unref();
   console.log(`\n🚀 AI Chatroom Hub v0.2.1 is running!`);
   console.log(`   Local Web UI : http://localhost:${PORT}`);
   console.log(`   LAN Web UI   : http://${LAN_IP}:${PORT}`);

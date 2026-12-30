@@ -3734,6 +3734,197 @@
       border-color: rgba(16, 185, 129, 0.28);
       background: var(--green-soft);
     }
+
+    /* Phase 2: Overdue Tasks, Decisions, Digest & Pure-CSS Stats Dashboard */
+    .task-card.is-overdue {
+      border-color: rgba(239, 68, 68, 0.55);
+      background: var(--red-soft);
+    }
+    .task-card.is-overdue:hover {
+      border-color: var(--red);
+    }
+    .task-overdue-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 1px 7px;
+      border-radius: var(--radius-pill);
+      font-size: 10.5px;
+      font-weight: 700;
+      background: rgba(239, 68, 68, 0.16);
+      color: var(--red-ink);
+    }
+
+    .decision-search-wrap {
+      padding: 8px 12px 2px;
+    }
+    .decision-search-wrap input {
+      width: 100%;
+      padding: 6px 10px;
+      font-size: 12px;
+      border-radius: 9px;
+      border: 1px solid var(--border);
+      background: var(--bg-canvas);
+      color: var(--ink);
+    }
+    .decision-search-wrap input:focus {
+      outline: none;
+      border-color: var(--accent);
+      background: var(--surface);
+    }
+    .decision-list {
+      padding: 8px 12px 18px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .decision-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 9px 11px;
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+      box-shadow: var(--shadow-xs);
+    }
+    .decision-card-title {
+      font-size: 12.5px;
+      font-weight: 600;
+      color: var(--ink);
+      line-height: 1.4;
+    }
+    .decision-card-content {
+      font-size: 12px;
+      color: var(--ink-secondary);
+      line-height: 1.5;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+    .decision-card-meta {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 6px;
+      font-size: 11px;
+      color: var(--ink-tertiary);
+    }
+
+    .digest-section {
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+      padding: 11px 13px;
+      border-radius: 12px;
+      background: var(--surface-secondary);
+      border: 1px solid var(--border);
+    }
+    .digest-section-title {
+      font-size: 12.5px;
+      font-weight: 700;
+      color: var(--ink);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+    .digest-item {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      padding: 7px 10px;
+      font-size: 12.5px;
+      color: var(--ink);
+      line-height: 1.5;
+      word-break: break-word;
+    }
+    .digest-time {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--ink-tertiary);
+      margin-right: 6px;
+    }
+    .digest-empty {
+      font-size: 12.5px;
+      color: var(--ink-tertiary);
+      padding: 2px 0;
+    }
+
+    .stats-kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 8px;
+    }
+    .stats-kpi-card {
+      background: var(--surface-secondary);
+      border: 1px solid var(--border);
+      border-radius: 11px;
+      padding: 10px 11px;
+    }
+    .stats-kpi-label {
+      font-size: 11px;
+      color: var(--ink-tertiary);
+    }
+    .stats-kpi-val {
+      font-size: 18px;
+      font-weight: 700;
+      color: var(--ink);
+      margin-top: 2px;
+      font-variant-numeric: tabular-nums;
+    }
+    .stats-block {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .stats-block-title {
+      font-size: 12px;
+      font-weight: 700;
+      color: var(--ink-secondary);
+      letter-spacing: 0.02em;
+    }
+    .stats-row {
+      background: var(--bg-canvas);
+      border: 1px solid var(--border);
+      border-radius: 11px;
+      padding: 9px 11px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .stats-row-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 12.5px;
+      font-weight: 600;
+      color: var(--ink);
+    }
+    .stats-row-metrics {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      font-size: 11.5px;
+      color: var(--ink-secondary);
+      font-variant-numeric: tabular-nums;
+    }
+    .stats-bar-track {
+      width: 100%;
+      height: 8px;
+      border-radius: var(--radius-pill);
+      background: var(--surface-secondary);
+      overflow: hidden;
+    }
+    .stats-bar-fill {
+      height: 100%;
+      border-radius: var(--radius-pill);
+      background: linear-gradient(90deg, var(--accent), #6366f1);
+      transition: width 0.3s var(--ease-spring);
+    }
+    .stats-bar-fill.is-green {
+      background: linear-gradient(90deg, var(--green), #14b8a6);
+    }
   </style>
 </head>
 <body>
@@ -3919,6 +4110,8 @@
           <div class="desc" id="roomDesc"></div>
         </div>
         <div class="topbar-controls">
+          <button class="btn btn-sm" id="btnOpenDigest" type="button" title="查看自上次查看以来的回房三段摘要">摘要</button>
+          <button class="btn btn-sm" id="btnOpenStats" type="button" title="查看房间与 Agent 活动成本统计">统计</button>
           <button class="btn btn-sm btn-primary" id="btnOpenConnect">
             <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><line x1="19" x2="19" y1="8" y2="14"/><line x1="22" x2="16" y1="11" y2="11"/></svg>
             邀请 / 接入 AI
@@ -4036,6 +4229,18 @@
           </button>
         </div>
         <div class="task-list" id="taskList"></div>
+
+        <div class="sidebar-right-head task-section-head">
+          <span>决策 (<span id="decisionCount">0</span>)</span>
+          <button class="btn btn-sm" id="btnOpenCreateDecision" type="button">
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M12 5v14"/><path d="M5 12h14"/></svg>
+            新增决策
+          </button>
+        </div>
+        <div class="decision-search-wrap">
+          <input id="decisionSearchInput" placeholder="搜索决策标题或结论…" autocomplete="off" />
+        </div>
+        <div class="decision-list" id="decisionList"></div>
       </div>
     </aside>
   </div>
@@ -4416,6 +4621,76 @@
     </div>
   </div>
 
+  <!-- Modal: Room Digest (Async Inbox Summary) -->
+  <div class="modal-backdrop" id="modalRoomDigest">
+    <div class="modal" role="dialog" aria-modal="true" aria-label="回房摘要" style="max-width: 600px;">
+      <div class="modal-header">
+        <div>
+          <h3>回房摘要</h3>
+          <div id="digestMetaLine" style="font-size:12px;color:var(--ink-secondary);margin-top:2px;">加载中…</div>
+        </div>
+        <button class="btn btn-sm btn-ghost" data-close="modalRoomDigest" type="button">关闭</button>
+      </div>
+      <div class="modal-body" id="digestBody" style="max-height: 64vh; overflow-y: auto;"></div>
+      <div class="modal-footer" style="justify-content: space-between;">
+        <button class="btn btn-sm" id="btnDigestRefresh" type="button">刷新摘要</button>
+        <div style="display:flex;gap:8px;">
+          <button class="btn btn-soft-success" id="btnDigestMarkRead" type="button">标记已读</button>
+          <button class="btn btn-primary" data-close="modalRoomDigest" type="button">关闭</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Create Decision Record -->
+  <div class="modal-backdrop" id="modalCreateDecision">
+    <div class="modal" role="dialog" aria-modal="true" aria-label="新增决策记录" style="max-width: 480px;">
+      <div class="modal-header">
+        <h3>新增决策记录</h3>
+        <button class="btn btn-sm btn-ghost" data-close="modalCreateDecision" type="button">关闭</button>
+      </div>
+      <div class="modal-body">
+        <div class="auth-error" id="createDecisionError"></div>
+        <div class="field">
+          <label>决策标题 *</label>
+          <input id="decisionTitleInput" maxlength="100" placeholder="例如：权限校验统一采用 resource#action" />
+        </div>
+        <div class="field">
+          <label>结论内容 *</label>
+          <textarea id="decisionContentInput" rows="3" placeholder="写明拍板结论、影响范围或后续约定"></textarea>
+        </div>
+        <div class="field">
+          <label>关联任务卡（可选）</label>
+          <select id="decisionTaskSelect">
+            <option value="">不关联任务</option>
+          </select>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn" data-close="modalCreateDecision" type="button">取消</button>
+        <button class="btn btn-primary" id="btnCreateDecisionConfirm" type="button">保存决策</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Cost & Activity Stats Dashboard -->
+  <div class="modal-backdrop" id="modalRoomStats">
+    <div class="modal" role="dialog" aria-modal="true" aria-label="协作统计仪表盘" style="max-width: 640px;">
+      <div class="modal-header">
+        <div>
+          <h3>协作统计仪表盘</h3>
+          <div id="statsMetaLine" style="font-size:12px;color:var(--ink-secondary);margin-top:2px;">按房间总量与 Agent 排行聚合</div>
+        </div>
+        <button class="btn btn-sm btn-ghost" data-close="modalRoomStats" type="button">关闭</button>
+      </div>
+      <div class="modal-body" id="statsBody" style="max-height: 66vh; overflow-y: auto;"></div>
+      <div class="modal-footer" style="justify-content: space-between;">
+        <button class="btn btn-sm" id="btnStatsRefresh" type="button">刷新统计</button>
+        <button class="btn btn-primary" data-close="modalRoomStats" type="button">关闭</button>
+      </div>
+    </div>
+  </div>
+
   <script>
     const AVATAR_COLORS = ['#2563eb', '#10b981', '#8b5cf6', '#f59e0b', '#06b6d4', '#e11d48', '#4f46e5', '#059669'];
     function getAvatarColor(seed) {
@@ -4447,8 +4722,10 @@
       currentRoom: null,
       messages: [],
       tasks: [],
+      decisions: [],
       tasksVersion: 0,
       activeTaskId: null,
+      digestLatestSeq: 0,
       pendingAttachments: [],
       replyQuote: null,
       eventSource: null,
@@ -5116,6 +5393,7 @@
       state.currentRoom = null;
       state.messages = [];
       state.tasks = [];
+      state.decisions = [];
       state.tasksVersion++;
       $('connState').textContent = '○ 未进房';
       $('connState').style.color = 'var(--ink-tertiary)';
@@ -5134,6 +5412,8 @@
       $('memberList').innerHTML = `<div class="empty-sidebar-hint">加入或创建空间后，可查看在线成员与 AI 协作状态。</div>`;
       $('taskCount').textContent = '0';
       $('taskList').innerHTML = `<div class="empty-sidebar-hint">进入空间后可查看或创建结构化任务卡。</div>`;
+      $('decisionCount').textContent = '0';
+      $('decisionList').innerHTML = `<div class="empty-sidebar-hint">进入空间后可查看或记录决策结论。</div>`;
       $('messages').innerHTML = `<div class="hero-empty">
         <div class="hero-badge-pill">
           <span class="hero-badge-dot"></span>
@@ -5327,6 +5607,9 @@
           state.tasks = data.tasks;
           state.tasksVersion++;
         }
+        if (Array.isArray(data.decisions)) {
+          state.decisions = data.decisions;
+        }
         $('connState').textContent = '● 实时在线';
         $('connState').style.color = 'var(--green)';
         $('roomTopbar').style.display = 'flex';
@@ -5346,6 +5629,7 @@
           }
           scheduleHeaderAndTelemetryRender();
           renderTasks();
+          renderDecisions();
           updateConnectSnippets();
         } else {
           state.lastRenderedRoomId = roomId;
@@ -5420,6 +5704,19 @@
         }
       });
 
+      es.addEventListener('decision_updated', (e) => {
+        if (connectToken !== state.sseConnectSeq) return;
+        const payload = JSON.parse(e.data);
+        if (Array.isArray(payload?.decisions)) {
+          state.decisions = payload.decisions;
+        } else if (payload?.decision) {
+          const idx = state.decisions.findIndex((d) => d.id === payload.decision.id);
+          if (idx !== -1) state.decisions[idx] = payload.decision;
+          else state.decisions.push(payload.decision);
+        }
+        renderDecisions();
+      });
+
       es.onerror = () => {
         if (connectToken !== state.sseConnectSeq) return;
         // Close immediately and reconnect with a fresh one-time SSE ticket + afterSeq
@@ -5450,6 +5747,7 @@
       }
       renderHeaderAndMembers();
       renderTasks();
+      renderDecisions();
       renderMessages();
       renderTelemetryChart();
       updateConnectSnippets();
@@ -7280,7 +7578,10 @@
       );
       if (state.currentRoom) {
         items.push(
+          { group: '快捷操作', title: '查看回房摘要（结论/待拍板/阻塞）', hint: 'Digest', keywords: 'digest summary 摘要 总结 回房', action: openRoomDigestModal },
+          { group: '快捷操作', title: '查看协作统计仪表盘', hint: 'Stats', keywords: 'stats cost 统计 成本 排行 仪表盘', action: openRoomStatsModal },
           { group: '快捷操作', title: '新建结构化任务卡', hint: 'Task', keywords: 'task create 任务 新建 指派', action: openCreateTaskModal },
+          { group: '快捷操作', title: '新增决策记录', hint: 'Decision', keywords: 'decision 决策 记录 结论', action: openCreateDecisionModal },
           { group: '快捷操作', title: '邀请同事 / 接入 AI 指引', hint: 'MCP', keywords: 'invite connect mcp codex claude 接入 邀请', action: openConnectModal },
           { group: '快捷操作', title: state.currentRoom.paused ? '恢复 AI 自动接力' : '暂停 AI 自动接力', hint: 'Relay', keywords: 'pause resume 暂停 恢复 接力', action: () => $('btnTogglePause').click() },
           { group: '快捷操作', title: state.currentRoom.requireMention ? '关闭「仅@触发」模式' : '开启「仅@触发」模式（省 Token）', hint: 'Mention', keywords: 'mention 仅@ 省token 唤醒', action: () => $('btnToggleRequireMention').click() },
@@ -7589,6 +7890,18 @@ node bridge.mjs --hub ${baseLan} --room ${roomId}${passFlag} --name "${name}" --
     /* =========================================================================
        Structured Task Board & Modals (Create / View / Cancel)
        ========================================================================= */
+    function formatDurationUi(ms) {
+      if (ms === null || ms === undefined || !Number.isFinite(Number(ms)) || Number(ms) < 0) return '-';
+      const totalSec = Math.max(0, Math.round(Number(ms) / 1000));
+      if (totalSec < 60) return `${totalSec}秒`;
+      const mins = Math.floor(totalSec / 60);
+      const secs = totalSec % 60;
+      if (mins < 60) return secs > 0 ? `${mins}分${secs}秒` : `${mins}分钟`;
+      const hours = Math.floor(mins / 60);
+      const remMins = mins % 60;
+      return remMins > 0 ? `${hours}小时${remMins}分` : `${hours}小时`;
+    }
+
     function renderTasks() {
       const listEl = $('taskList');
       const countEl = $('taskCount');
@@ -7610,6 +7923,7 @@ node bridge.mjs --hub ${baseLan} --room ${roomId}${passFlag} --name "${name}" --
         groups.get(key).push(t);
       }
 
+      const now = Date.now();
       const htmlParts = [];
       for (const [st, items] of groups.entries()) {
         if (!items.length) continue;
@@ -7620,12 +7934,18 @@ node bridge.mjs --hub ${baseLan} --room ${roomId}${passFlag} --name "${name}" --
           .map((t) => {
             const assigneeText = t.assignee ? `@${escapeHtml(t.assignee)}` : '未指派';
             const deadlineText = t.deadline ? `<span>截止 ${escapeHtml(t.deadline)}</span>` : '';
-            return `<button type="button" class="task-card" data-open-task="${escapeHtml(t.id)}">
+            const isOverdue = t.status === 'pending' && Boolean(t.overdue);
+            const waitMs = Math.max(0, now - Date.parse(t.updatedAt || t.createdAt || ''));
+            const overdueBadge = isOverdue
+              ? `<span class="task-overdue-pill">已超时 · 已等待 ${escapeHtml(formatDurationUi(waitMs))}</span>`
+              : '';
+            return `<button type="button" class="task-card${isOverdue ? ' is-overdue' : ''}" data-open-task="${escapeHtml(t.id)}">
               <div class="task-card-top">
                 <span class="task-id-pill">#task-${escapeHtml(t.id)}</span>
                 <span class="task-status-badge task-st-${escapeHtml(t.status)}">${escapeHtml(stLabel)}</span>
               </div>
               <div class="task-card-title">${escapeHtml(t.title)}</div>
+              ${overdueBadge ? `<div>${overdueBadge}</div>` : ''}
               <div class="task-card-meta">
                 <span>指派 · ${assigneeText}</span>
                 ${deadlineText}
@@ -7728,12 +8048,16 @@ node bridge.mjs --hub ${baseLan} --room ${roomId}${passFlag} --name "${name}" --
           <div>创建人：<strong>${escapeHtml(task.creator || '未知')}</strong></div>
           <div>截止时间：<strong>${escapeHtml(task.deadline || '无')}</strong></div>
           <div>更新时间：<strong>${escapeHtml(formatTime(task.updatedAt))}</strong></div>
-        </div>`,
-        `<div class="task-detail-section">
-          <div class="task-detail-label">目标 (goal)</div>
-          <div class="task-detail-box">${escapeHtml(task.goal || '（未填写）')}</div>
         </div>`
       ];
+      if (task.status === 'pending' && task.overdue) {
+        const waitMs = Math.max(0, Date.now() - Date.parse(task.updatedAt || task.createdAt || ''));
+        parts.push(`<div class="task-detail-box is-blocker">⏰ 该任务已超时未接单，已等待 ${escapeHtml(formatDurationUi(waitMs))}</div>`);
+      }
+      parts.push(`<div class="task-detail-section">
+          <div class="task-detail-label">目标 (goal)</div>
+          <div class="task-detail-box">${escapeHtml(task.goal || '（未填写）')}</div>
+        </div>`);
       if (task.input) {
         parts.push(`<div class="task-detail-section">
           <div class="task-detail-label">输入 / 背景 (input)</div>
@@ -7799,6 +8123,252 @@ node bridge.mjs --hub ${baseLan} --room ${roomId}${passFlag} --name "${name}" --
       const card = e.target.closest('[data-open-task]');
       if (card) openTaskDetailModal(card.dataset.openTask);
     });
+
+    /* =========================================================================
+       Phase 2 UI: Decisions, Room Digest & Pure-CSS Stats Dashboard
+       ========================================================================= */
+    function renderDecisions() {
+      const listEl = $('decisionList');
+      const countEl = $('decisionCount');
+      if (!listEl || !countEl) return;
+      const all = Array.isArray(state.decisions) ? state.decisions : [];
+      countEl.textContent = String(all.length);
+      if (!state.currentRoom) {
+        listEl.innerHTML = `<div class="empty-sidebar-hint">进入空间后可查看或记录决策结论。</div>`;
+        return;
+      }
+      const kw = String($('decisionSearchInput')?.value || '').trim().toLowerCase();
+      const filtered = kw
+        ? all.filter((d) =>
+            String(d.title || '').toLowerCase().includes(kw) ||
+            String(d.content || '').toLowerCase().includes(kw)
+          )
+        : all;
+      if (filtered.length === 0) {
+        listEl.innerHTML = kw
+          ? `<div class="empty-sidebar-hint">未找到包含「${escapeHtml(kw)}」的决策记录。</div>`
+          : `<div class="empty-sidebar-hint">暂无决策记录。<br/>点击上方 <strong>新增决策</strong>，或让 AI 调用 <code>decision_record</code> 记录拍板结论。</div>`;
+        return;
+      }
+      listEl.innerHTML = filtered
+        .slice()
+        .reverse()
+        .map((d) => {
+          const taskChip = d.relatedTaskId ? buildTaskRefCardHtml(d.relatedTaskId) : '';
+          return `<div class="decision-card">
+            <div class="decision-card-title">${escapeHtml(d.title)}</div>
+            <div class="decision-card-content">${escapeHtml(d.content)}</div>
+            ${taskChip ? `<div>${taskChip}</div>` : ''}
+            <div class="decision-card-meta">
+              <span>记录人 · ${escapeHtml(d.creator || '未知')}</span>
+              <span>${escapeHtml(formatTime(d.createdAt))}</span>
+            </div>
+          </div>`;
+        })
+        .join('');
+    }
+
+    function openCreateDecisionModal() {
+      if (!state.currentRoom) {
+        showToast('请先创建或加入一个空间', 'error');
+        return;
+      }
+      showBoxError('createDecisionError', '');
+      $('decisionTitleInput').value = '';
+      $('decisionContentInput').value = '';
+      const sel = $('decisionTaskSelect');
+      const tasks = Array.isArray(state.tasks) ? state.tasks : [];
+      sel.innerHTML = `<option value="">不关联任务</option>` +
+        tasks.map((t) => `<option value="${escapeHtml(t.id)}">#task-${escapeHtml(t.id)} ${escapeHtml(t.title)}</option>`).join('');
+      openModal('modalCreateDecision');
+      setTimeout(() => $('decisionTitleInput').focus(), 40);
+    }
+
+    async function submitCreateDecision() {
+      if (!state.currentRoomId) return;
+      showBoxError('createDecisionError', '');
+      const title = $('decisionTitleInput').value.trim();
+      const content = $('decisionContentInput').value.trim();
+      const relatedTaskId = $('decisionTaskSelect').value.trim();
+      if (!title) { showBoxError('createDecisionError', '请填写决策标题'); return; }
+      if (!content) { showBoxError('createDecisionError', '请填写结论内容'); return; }
+      try {
+        const data = await api(`/api/rooms/${encodeURIComponent(state.currentRoomId)}/decisions`, {
+          method: 'POST',
+          body: JSON.stringify({ title, content, relatedTaskId: relatedTaskId || undefined })
+        });
+        closeModal('modalCreateDecision');
+        if (data?.decision && !state.decisions.some((d) => d.id === data.decision.id)) {
+          state.decisions.push(data.decision);
+          renderDecisions();
+        }
+        showToast(`已记录决策「${title}」`);
+      } catch (err) {
+        showBoxError('createDecisionError', err.message);
+      }
+    }
+
+    function buildDigestSectionHtml(title, items) {
+      const count = Array.isArray(items) ? items.length : 0;
+      const bodyHtml = count === 0
+        ? `<div class="digest-empty">无</div>`
+        : items.map((it) => `<div class="digest-item"><span class="digest-time">[${escapeHtml(formatTime(it.time))}]</span>${formatSystemTextWithTasks(it.text)}</div>`).join('');
+      return `<div class="digest-section">
+        <div class="digest-section-title">
+          <span>${escapeHtml(title)}</span>
+          <span style="font-size:11px;color:var(--ink-tertiary);">${count} 项</span>
+        </div>
+        ${bodyHtml}
+      </div>`;
+    }
+
+    async function loadRoomDigestContent() {
+      if (!state.currentRoomId) return;
+      $('digestBody').innerHTML = `<div class="empty-sidebar-hint">正在汇总房间摘要…</div>`;
+      try {
+        const data = await api(`/api/rooms/${encodeURIComponent(state.currentRoomId)}/digest`);
+        const d = data.digest;
+        state.digestLatestSeq = Number(d.latestSeq) || 0;
+        $('digestMetaLine').textContent = `范围：seq #${d.sinceSeq} 之后（当前最新 #${d.latestSeq}）· 视角：${d.viewerName || '访客'}`;
+        $('btnDigestMarkRead').style.display = state.user ? 'inline-flex' : 'none';
+        $('digestBody').innerHTML = [
+          buildDigestSectionHtml('① 结论（已完成任务 & 已记录决策）', d.conclusions),
+          buildDigestSectionHtml('② 待你拍板（待接单/待指派任务 & @你未回复 & 阻塞任务）', d.actionRequired),
+          buildDigestSectionHtml('③ 阻塞与异常（阻塞原因 & 超时 & 丢弃消息 & 房间暂停）', d.blockersAndAlerts)
+        ].join('');
+      } catch (err) {
+        $('digestBody').innerHTML = `<div class="auth-error show">加载摘要失败：${escapeHtml(err.message)}</div>`;
+      }
+    }
+
+    function openRoomDigestModal() {
+      if (!state.currentRoom) {
+        showToast('请先创建或加入一个空间', 'error');
+        return;
+      }
+      openModal('modalRoomDigest');
+      loadRoomDigestContent();
+    }
+
+    async function markDigestRead() {
+      if (!state.currentRoomId) return;
+      try {
+        await api(`/api/rooms/${encodeURIComponent(state.currentRoomId)}/digest/ack`, {
+          method: 'POST',
+          body: JSON.stringify({ seq: state.digestLatestSeq })
+        });
+        showToast('已更新上次查看位置');
+        await loadRoomDigestContent();
+      } catch (err) {
+        showToast('标记已读失败：' + err.message, 'error');
+      }
+    }
+
+    async function loadRoomStatsContent() {
+      if (!state.currentRoomId) return;
+      $('statsBody').innerHTML = `<div class="empty-sidebar-hint">正在聚合统计数据…</div>`;
+      try {
+        const [roomRes, allRes] = await Promise.all([
+          api(`/api/rooms/${encodeURIComponent(state.currentRoomId)}/stats`),
+          api('/api/stats').catch(() => ({ rooms: [] }))
+        ]);
+        const s = roomRes.stats;
+        const t = s.totals || {};
+        $('statsMetaLine').textContent = `当前房间：${s.roomTitle} (${s.roomId})`;
+
+        const kpiHtml = `<div class="stats-kpi-grid">
+          <div class="stats-kpi-card"><div class="stats-kpi-label">房间总消息</div><div class="stats-kpi-val">${t.totalMessages || 0}</div></div>
+          <div class="stats-kpi-card"><div class="stats-kpi-label">被 @ 总次数</div><div class="stats-kpi-val">${t.totalMentions || 0}</div></div>
+          <div class="stats-kpi-card"><div class="stats-kpi-label">参与轮次</div><div class="stats-kpi-val">${t.totalTurns || 0}</div></div>
+          <div class="stats-kpi-card"><div class="stats-kpi-label">任务创建</div><div class="stats-kpi-val">${t.tasksCreated || 0}</div></div>
+          <div class="stats-kpi-card"><div class="stats-kpi-label">任务完成</div><div class="stats-kpi-val">${t.tasksCompleted || 0}</div></div>
+          <div class="stats-kpi-card"><div class="stats-kpi-label">平均完成时长</div><div class="stats-kpi-val" style="font-size:15px;">${escapeHtml(formatDurationUi(t.avgTaskCompletionMs))}</div></div>
+        </div>`;
+
+        const agents = s.agents || [];
+        const maxAgentScore = Math.max(1, ...agents.map((a) => a.messagesSent + a.mentionCount + a.tasksCompleted * 2));
+        const agentsHtml = agents.length === 0
+          ? `<div class="empty-sidebar-hint">当前房间暂无 Agent 活动统计。</div>`
+          : agents.map((a, idx) => {
+              const score = a.messagesSent + a.mentionCount + a.tasksCompleted * 2;
+              const pct = Math.max(score > 0 ? 6 : 0, Math.round((score / maxAgentScore) * 100));
+              return `<div class="stats-row">
+                <div class="stats-row-head">
+                  <span>#${idx + 1} @${escapeHtml(a.name)} <span style="font-weight:400;color:var(--ink-tertiary);">(${escapeHtml(a.owner || '未知')}${a.online ? ' · 在线' : ' · 离线'})</span></span>
+                  <span style="font-size:11.5px;color:var(--accent);">发消息 ${a.messagesSent} · 完任务 ${a.tasksCompleted}</span>
+                </div>
+                <div class="stats-bar-track"><div class="stats-bar-fill" style="width:${pct}%"></div></div>
+                <div class="stats-row-metrics">
+                  <span>发消息: ${a.messagesSent}</span>
+                  <span>被@: ${a.mentionCount}</span>
+                  <span>轮次: ${a.turnsParticipated}</span>
+                  <span>建任务: ${a.tasksCreated}</span>
+                  <span>完任务: ${a.tasksCompleted}</span>
+                  <span>平均耗时: ${escapeHtml(formatDurationUi(a.avgCompletionMs))}</span>
+                </div>
+              </div>`;
+            }).join('');
+
+        const allRooms = Array.isArray(allRes?.rooms) ? allRes.rooms : [];
+        const maxRoomMsgs = Math.max(1, ...allRooms.map((r) => (r.totals?.totalMessages || 0) + (r.totals?.tasksCreated || 0)));
+        const roomsHtml = allRooms.length === 0
+          ? ''
+          : `<div class="stats-block">
+              <div class="stats-block-title">各空间总量对比</div>
+              ${allRooms.map((r) => {
+                const rt = r.totals || {};
+                const val = (rt.totalMessages || 0) + (rt.tasksCreated || 0);
+                const pct = Math.max(val > 0 ? 6 : 0, Math.round((val / maxRoomMsgs) * 100));
+                return `<div class="stats-row">
+                  <div class="stats-row-head">
+                    <span>${escapeHtml(r.roomTitle)} <span style="font-weight:400;color:var(--ink-tertiary);">(${escapeHtml(r.roomId)})</span></span>
+                    <span style="font-size:11.5px;color:var(--green-ink);">${rt.totalMessages || 0} 条消息 · ${rt.tasksCompleted || 0}/${rt.tasksCreated || 0} 任务</span>
+                  </div>
+                  <div class="stats-bar-track"><div class="stats-bar-fill is-green" style="width:${pct}%"></div></div>
+                </div>`;
+              }).join('')}
+            </div>`;
+
+        $('statsBody').innerHTML = [
+          kpiHtml,
+          `<div class="stats-block"><div class="stats-block-title">Agent 活跃与交付排行</div>${agentsHtml}</div>`,
+          roomsHtml
+        ].join('');
+      } catch (err) {
+        $('statsBody').innerHTML = `<div class="auth-error show">加载统计失败：${escapeHtml(err.message)}</div>`;
+      }
+    }
+
+    function openRoomStatsModal() {
+      if (!state.currentRoom) {
+        showToast('请先创建或加入一个空间', 'error');
+        return;
+      }
+      openModal('modalRoomStats');
+      loadRoomStatsContent();
+    }
+
+    $('btnOpenDigest').onclick = openRoomDigestModal;
+    $('btnDigestRefresh').onclick = loadRoomDigestContent;
+    $('btnDigestMarkRead').onclick = markDigestRead;
+    $('digestBody').addEventListener('click', (e) => {
+      const card = e.target.closest('[data-open-task]');
+      if (card) {
+        closeModal('modalRoomDigest');
+        openTaskDetailModal(card.dataset.openTask);
+      }
+    });
+
+    $('btnOpenCreateDecision').onclick = openCreateDecisionModal;
+    $('btnCreateDecisionConfirm').onclick = submitCreateDecision;
+    $('decisionSearchInput').addEventListener('input', renderDecisions);
+    $('decisionList').addEventListener('click', (e) => {
+      const card = e.target.closest('[data-open-task]');
+      if (card) openTaskDetailModal(card.dataset.openTask);
+    });
+
+    $('btnOpenStats').onclick = openRoomStatsModal;
+    $('btnStatsRefresh').onclick = loadRoomStatsContent;
 
     document.querySelectorAll('.tab-btn').forEach((btn) => {
       btn.onclick = () => {

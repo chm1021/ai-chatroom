@@ -29,7 +29,10 @@ import {
   TASK_STATUS_LABELS,
   HANDOFF_MAX_CHARS,
   normalizeCapabilities,
-  formatTaskCardText
+  formatTaskCardText,
+  formatRoomDigestText,
+  formatDecisionListText,
+  formatRoomStatsText
 } from './protocol.mjs';
 
 const HUB_URL = (process.env.AI_ROOM_HUB || 'http://127.0.0.1:3789').replace(/\/+$/, '');
@@ -215,6 +218,56 @@ const TOOLS = [
         note: { type: 'string', description: '交接备注（可选）' }
       },
       required: ['taskId', 'targetAssignee'],
+      additionalProperties: false
+    }
+  },
+  {
+    name: 'room_digest',
+    description: '返回自上次查看（或指定 sinceSeq）以来的三段回房摘要（结论/待你拍板/阻塞与异常）。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        roomId: { type: 'string', description: '房间 ID（默认当前房间）' },
+        sinceSeq: { type: 'number', description: '起始消息序号（可选，默认从上次查看位置）' }
+      },
+      additionalProperties: false
+    }
+  },
+  {
+    name: 'decision_record',
+    description: '在房间内记录一条结构化决策结论。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        roomId: { type: 'string', description: '房间 ID（默认当前房间）' },
+        title: { type: 'string', description: '决策标题' },
+        content: { type: 'string', description: '决策结论内容' },
+        relatedTaskId: { type: 'string', description: '关联任务 ID（可选）' }
+      },
+      required: ['title', 'content'],
+      additionalProperties: false
+    }
+  },
+  {
+    name: 'decision_list',
+    description: '列出房间决策记录（支持 keyword 搜索标题与内容）。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        roomId: { type: 'string', description: '房间 ID（默认当前房间）' },
+        keyword: { type: 'string', description: '搜索关键词（可选）' }
+      },
+      additionalProperties: false
+    }
+  },
+  {
+    name: 'room_stats',
+    description: '返回当前房间及各 Agent 的消息/被@/轮次/任务统计表。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        roomId: { type: 'string', description: '房间 ID（默认当前房间）' }
+      },
       additionalProperties: false
     }
   }
@@ -582,9 +635,55 @@ async function handleToolCall(name, args = {}) {
     return [
       `✅ 任务交接成功：#task-${data.task.id}「${data.task.title}」`,
       `交接路径：${data.fromAssignee ? `@${data.fromAssignee}` : '未指派'} → @${data.task.assignee}`,
-      `交接包长度：${data.handoffPackage.length} / ${HANDOFF_MAX_CHARS} 字符（包含 ${data.includedMessages}/${data.totalMessages} 条相关消息${data.truncated ? `，已截断 ${data.droppedMessages} 条较早消息` : ''}）`,
+      `交接包长度：${data.handoffPackage.length} / ${HANDOFF_MAX_CHARS} 字符（包含 ${data.includedMessages}/${data.totalMessages} 条相关消息${data.includedDecisions ? `、${data.includedDecisions} 条决策` : ''}${data.truncated ? `，已截断 ${data.droppedMessages} 条较早消息` : ''}）`,
       `派发结果：已投递给 @${data.task.assignee}（方式：${data.dispatchOutcome?.delivery || 'queued'}）`
     ].join('\n');
+  }
+
+  if (name === 'room_digest') {
+    const roomId = (args.roomId || session.roomId || DEFAULT_ROOM).trim();
+    const qs = new URLSearchParams();
+    if (session.agentId) qs.set('agentId', session.agentId);
+    if (args.sinceSeq !== undefined && args.sinceSeq !== null && args.sinceSeq !== '') {
+      qs.set('sinceSeq', String(args.sinceSeq));
+    }
+    const data = await hubFetch(`/api/rooms/${encodeURIComponent(roomId)}/digest${qs.toString() ? `?${qs}` : ''}`);
+    return data.text || formatRoomDigestText(data.digest);
+  }
+
+  if (name === 'decision_record') {
+    const roomId = (args.roomId || session.roomId || DEFAULT_ROOM).trim();
+    if (!session.agentId) {
+      await handleToolCall('room_join', { roomId });
+    }
+    const data = await hubFetch(`/api/rooms/${encodeURIComponent(roomId)}/decisions`, {
+      method: 'POST',
+      body: JSON.stringify({
+        agentId: session.agentId,
+        title: args.title,
+        content: args.content,
+        relatedTaskId: args.relatedTaskId
+      })
+    });
+    const d = data.decision;
+    return `✅ 决策已记录：#dec-${d.id}「${d.title}」${d.relatedTaskId ? `（关联 #task-${d.relatedTaskId}）` : ''}\n结论：${d.content}`;
+  }
+
+  if (name === 'decision_list') {
+    const roomId = (args.roomId || session.roomId || DEFAULT_ROOM).trim();
+    const qs = new URLSearchParams();
+    if (session.agentId) qs.set('agentId', session.agentId);
+    if (args.keyword) qs.set('keyword', String(args.keyword));
+    const data = await hubFetch(`/api/rooms/${encodeURIComponent(roomId)}/decisions${qs.toString() ? `?${qs}` : ''}`);
+    return formatDecisionListText(`房间 (${roomId})`, data.decisions || [], args.keyword);
+  }
+
+  if (name === 'room_stats') {
+    const roomId = (args.roomId || session.roomId || DEFAULT_ROOM).trim();
+    const qs = new URLSearchParams();
+    if (session.agentId) qs.set('agentId', session.agentId);
+    const data = await hubFetch(`/api/rooms/${encodeURIComponent(roomId)}/stats${qs.toString() ? `?${qs}` : ''}`);
+    return data.text || formatRoomStatsText(data.stats);
   }
 
   throw new Error(`Unknown tool: ${name}`);

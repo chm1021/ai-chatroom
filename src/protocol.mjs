@@ -458,6 +458,7 @@ export function buildHandoffPackage({
   toAssignee,
   note = '',
   relatedMessages = [],
+  relatedDecisions = [],
   maxChars = HANDOFF_MAX_CHARS
 }) {
   const limit = Math.max(1000, Number(maxChars) || HANDOFF_MAX_CHARS);
@@ -470,6 +471,17 @@ export function buildHandoffPackage({
     headerLines.push(`交接备注：${note}`);
   }
   headerLines.push('', formatTaskCardText(task, { includeInstructions: false, heading: '=== 任务卡全文 ===' }));
+
+  if (Array.isArray(relatedDecisions) && relatedDecisions.length > 0) {
+    headerLines.push('', '=== 相关决策记录 ===');
+    for (const d of relatedDecisions) {
+      const refPart = d.relatedTaskId ? ` (关联 #task-${d.relatedTaskId})` : '';
+      const contentSnippet = String(d.content || '').length > 300
+        ? `${String(d.content).slice(0, 300)}…`
+        : String(d.content || '');
+      headerLines.push(`- [${formatShortTime(d.createdAt)}] 「${d.title}」(${d.creator || '未知'})${refPart}：${contentSnippet}`);
+    }
+  }
 
   const footer = [
     '',
@@ -565,4 +577,100 @@ export function buildHandoffPackage({
     includedMessages: kept.length,
     droppedMessages: droppedCount
   };
+}
+
+// ============================================================================
+// Phase 2 Helpers: Digest, Decisions, Timeout Formatting & Room Stats
+// ============================================================================
+
+export function formatShortTime(iso) {
+  const ts = Date.parse(iso || '');
+  if (!Number.isFinite(ts)) return '-';
+  const d = new Date(ts);
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
+export function formatDurationZh(ms) {
+  if (ms === null || ms === undefined || !Number.isFinite(Number(ms)) || Number(ms) < 0) return '-';
+  const totalSec = Math.max(0, Math.round(Number(ms) / 1000));
+  if (totalSec < 60) return `${totalSec}秒`;
+  const mins = Math.floor(totalSec / 60);
+  const secs = totalSec % 60;
+  if (mins < 60) return secs > 0 ? `${mins}分${secs}秒` : `${mins}分钟`;
+  const hours = Math.floor(mins / 60);
+  const remMins = mins % 60;
+  return remMins > 0 ? `${hours}小时${remMins}分` : `${hours}小时`;
+}
+
+export function formatRoomDigestText(digest) {
+  const lines = [
+    `📋 房间「${digest.roomTitle}」(ID: ${digest.roomId}) 回房摘要`,
+    `范围：seq #${digest.sinceSeq} 之后（当前最新 #${digest.latestSeq}） | 视角：${digest.viewerName || '访客'}`,
+    '',
+    '【① 结论】'
+  ];
+
+  if (!digest.conclusions || digest.conclusions.length === 0) {
+    lines.push('无');
+  } else {
+    for (const item of digest.conclusions) {
+      lines.push(`- [${formatShortTime(item.time)}] ${item.text}`);
+    }
+  }
+
+  lines.push('', '【② 待你拍板】');
+  if (!digest.actionRequired || digest.actionRequired.length === 0) {
+    lines.push('无');
+  } else {
+    for (const item of digest.actionRequired) {
+      lines.push(`- [${formatShortTime(item.time)}] ${item.text}`);
+    }
+  }
+
+  lines.push('', '【③ 阻塞与异常】');
+  if (!digest.blockersAndAlerts || digest.blockersAndAlerts.length === 0) {
+    lines.push('无');
+  } else {
+    for (const item of digest.blockersAndAlerts) {
+      lines.push(`- [${formatShortTime(item.time)}] ${item.text}`);
+    }
+  }
+
+  return lines.join('\n');
+}
+
+export function formatDecisionListText(roomLabel, decisions = [], keyword = '') {
+  if (!decisions.length) {
+    return `${roomLabel} 暂无${keyword ? `包含「${keyword}」的` : ''}决策记录。`;
+  }
+  const rows = decisions.map((d) => {
+    const taskPart = d.relatedTaskId ? ` | 关联 #task-${d.relatedTaskId}` : '';
+    return `- [${formatShortTime(d.createdAt)}] #dec-${d.id} 「${d.title}」(记录人: ${d.creator}${taskPart})\n  结论：${d.content}`;
+  });
+  return `${roomLabel} 决策记录（共 ${decisions.length} 条${keyword ? `，关键词: "${keyword}"` : ''}）：\n${rows.join('\n')}`;
+}
+
+export function formatRoomStatsText(stats) {
+  const t = stats.totals || {};
+  const lines = [
+    `📊 房间「${stats.roomTitle}」(ID: ${stats.roomId}) 协作统计`,
+    `总览：发送消息 ${t.totalMessages || 0} 条（Agent ${t.agentMessages || 0} / 人类 ${t.humanMessages || 0}）| 被 @ ${t.totalMentions || 0} 次 | 参与轮次 ${t.totalTurns || 0} | 任务创建 ${t.tasksCreated || 0} / 完成 ${t.tasksCompleted || 0} | 平均完成时长 ${formatDurationZh(t.avgTaskCompletionMs)}`,
+    ''
+  ];
+
+  const agents = stats.agents || [];
+  if (!agents.length) {
+    lines.push('暂无 Agent 活动统计数据。');
+    return lines.join('\n');
+  }
+
+  lines.push('Agent 排行（名称 | 主人 | 发消息 | 被@ | 轮次 | 建任务 | 完任务 | 平均完成时长）：');
+  agents.forEach((a, idx) => {
+    const avgStr = formatDurationZh(a.avgCompletionMs);
+    lines.push(
+      `${idx + 1}. @${a.name} (${a.owner || '未知'}${a.online ? '·在线' : '·离线'}) | 发消息:${a.messagesSent} | 被@:${a.mentionCount} | 轮次:${a.turnsParticipated} | 建任务:${a.tasksCreated} | 完任务:${a.tasksCompleted} | 平均耗时:${avgStr}`
+    );
+  });
+  return lines.join('\n');
 }
