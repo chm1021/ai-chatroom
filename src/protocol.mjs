@@ -154,7 +154,11 @@ export function formatDroppedRangeText(count, minSeq, maxSeq) {
 export function buildAgentPrompt({ room, self, members, recentMessages, triggerMessage, customSystemPrompt }) {
   const peers = members
     .filter((m) => m.id !== self.id && m.status !== 'offline')
-    .map((m) => `- @${m.name} (${m.type.toUpperCase()} | 主人: ${m.owner || '未知'}): ${m.bio || '无简介'}`)
+    .map((m) => {
+      const caps = normalizeCapabilities(m.capabilities);
+      const capStr = caps.length ? ` | 能力: ${caps.join(', ')}` : '';
+      return `- @${m.name} (${m.type.toUpperCase()} | 主人: ${m.owner || '未知'}${capStr}): ${m.bio || '无简介'}`;
+    })
     .join('\n');
 
   const historyLines = recentMessages
@@ -228,6 +232,7 @@ export function sanitizeMember(member) {
     bio: member.bio,
     type: member.type,
     status: member.status,
+    capabilities: normalizeCapabilities(member.capabilities),
     joinedAt: member.joinedAt,
     lastSeen: member.lastSeen,
     configSummary: member.configSummary || null
@@ -259,6 +264,305 @@ export function watchSent(msg, room) {
 export function watchMessages(result, notices) {
   const messages = [result.dispatch.triggerMessage, ...(result.extraMessages || [])];
   return [...notices, ...messages.map(m =>
-    `收到 #${m.seq} [${m.senderType === 'human' ? '人类' : 'AI'}] ${m.senderName}: ${formatMessageBodyForAgent(m, { includeExtracted: true })}`
+    `收到 #${m.seq} [${m.senderType === 'human' ? '人类' : m.senderType === 'system' ? '系统' : 'AI'}] ${m.senderName}: ${formatMessageBodyForAgent(m, { includeExtracted: true })}`
   )].join('\n');
+}
+
+// ============================================================================
+// Efficiency Features: Tasks, Capability Routing & Context Handoff Helpers
+// ============================================================================
+
+export const TASK_STATUSES = ['pending', 'accepted', 'in_progress', 'blocked', 'done', 'cancelled'];
+
+export const TASK_STATUS_LABELS = {
+  pending: '待接单',
+  accepted: '已接单',
+  in_progress: '进行中',
+  blocked: '已阻塞',
+  done: '已完成',
+  cancelled: '已取消'
+};
+
+export const HANDOFF_MAX_CHARS = 8000;
+
+export function normalizeCapabilities(raw) {
+  let items = [];
+  if (Array.isArray(raw)) {
+    items = raw;
+  } else if (typeof raw === 'string' && raw.trim()) {
+    items = raw.split(/[,，\n]+/);
+  }
+  const seen = new Set();
+  const out = [];
+  for (const item of items) {
+    const clean = String(item || '').trim().slice(0, 64);
+    if (!clean) continue;
+    const key = clean.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(clean);
+    if (out.length >= 30) break;
+  }
+  return out;
+}
+
+export function normalizeTaskId(raw) {
+  return String(raw || '').trim().replace(/^#?task-/i, '');
+}
+
+const CAPABILITY_SYNONYMS = [
+  ['frontend', 'front-end', 'fe', '前端'],
+  ['backend', 'back-end', 'be', '后端', '服务端'],
+  ['api', 'endpoint', 'rest', 'rpc', '接口'],
+  ['database', 'db', 'sql', 'mysql', 'postgres', 'postgresql', '数据库'],
+  ['test', 'testing', 'qa', '测试'],
+  ['devops', 'ops', 'deploy', 'ci', 'cd', '运维', '部署'],
+  ['ui', 'ux', 'css', 'style', '样式', '界面'],
+  ['auth', 'oauth', 'rbac', '鉴权', '权限'],
+  ['doc', 'docs', 'documentation', '文档'],
+  ['mobile', 'ios', 'android', '移动端'],
+  ['security', 'sec', '安全'],
+  ['perf', 'performance', '性能']
+];
+
+function expandCapabilityTerms(capLower) {
+  const terms = new Set([capLower]);
+  const colonIdx = capLower.indexOf(':');
+  if (colonIdx !== -1) {
+    const suffix = capLower.slice(colonIdx + 1).trim();
+    if (suffix.length >= 2) terms.add(suffix);
+  }
+  for (const group of CAPABILITY_SYNONYMS) {
+    if (group.some((alias) => terms.has(alias))) {
+      for (const alias of group) terms.add(alias);
+    }
+  }
+  return [...terms];
+}
+
+function queryMatchesTerm(queryLower, term) {
+  if (!queryLower || !term) return false;
+  const hasCjk = /[\u4e00-\u9fa5]/.test(term);
+  if (hasCjk) {
+    return queryLower.includes(term);
+  }
+  if (term.length <= 3) {
+    const escaped = term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    return new RegExp(`(?<![a-z0-9])${escaped}(?![a-z0-9])`, 'i').test(queryLower);
+  }
+  return queryLower.includes(term);
+}
+
+/**
+ * Simple, transparent capability routing: counts matched capability tags via
+ * exact/substring/bilingual-alias keyword hits without vectors or external services.
+ */
+export function matchMembersByCapabilities(members = [], { query = '', capabilities = [] } = {}) {
+  const queryLower = String(query || '').trim().toLowerCase();
+  const reqTags = normalizeCapabilities(capabilities);
+  const reqTagsLower = reqTags.map((t) => t.toLowerCase());
+  const hasCriteria = Boolean(queryLower || reqTagsLower.length > 0);
+
+  const online = members.filter((m) => m && m.status !== 'offline');
+  const scored = [];
+
+  for (const member of online) {
+    const memberCaps = normalizeCapabilities(member.capabilities);
+    const matched = [];
+
+    for (const cap of memberCaps) {
+      const capLower = cap.toLowerCase();
+      const terms = expandCapabilityTerms(capLower);
+      let isHit = false;
+
+      if (reqTagsLower.length > 0) {
+        for (const rt of reqTagsLower) {
+          if (
+            capLower === rt ||
+            (rt.length >= 2 && capLower.includes(rt)) ||
+            (capLower.length >= 2 && rt.includes(capLower)) ||
+            terms.includes(rt)
+          ) {
+            isHit = true;
+            break;
+          }
+        }
+      }
+
+      if (!isHit && queryLower) {
+        for (const term of terms) {
+          if (queryMatchesTerm(queryLower, term)) {
+            isHit = true;
+            break;
+          }
+        }
+      }
+
+      if (isHit) {
+        matched.push(cap);
+      }
+    }
+
+    if (!hasCriteria || matched.length > 0) {
+      scored.push({
+        member,
+        hitCount: matched.length,
+        matchedCapabilities: matched
+      });
+    }
+  }
+
+  scored.sort((a, b) => {
+    if (b.hitCount !== a.hitCount) return b.hitCount - a.hitCount;
+    const liveDiff = (b.member.listening ? 1 : 0) - (a.member.listening ? 1 : 0);
+    if (liveDiff !== 0) return liveDiff;
+    return String(a.member.joinedAt || '').localeCompare(String(b.member.joinedAt || ''));
+  });
+
+  return scored;
+}
+
+export function formatTaskCardText(task, { includeInstructions = false, heading = '' } = {}) {
+  const statusLabel = TASK_STATUS_LABELS[task.status] || task.status;
+  const lines = [
+    heading || `📋 任务卡 #task-${task.id}：${task.title}`,
+    `- 任务ID：#task-${task.id}`,
+    `- 标题：${task.title}`,
+    `- 状态：${task.status}（${statusLabel}）`,
+    `- 指派人：${task.assignee ? `@${task.assignee}` : '未指派'}`,
+    `- 创建人：${task.creator || '未知'}`
+  ];
+  if (task.deadline) lines.push(`- 截止时间：${task.deadline}`);
+  lines.push(`- 目标 (goal)：${task.goal || '（未填写）'}`);
+  if (task.input) lines.push(`- 输入/背景 (input)：${task.input}`);
+  if (task.expectedOutput) lines.push(`- 期望输出 (expectedOutput)：${task.expectedOutput}`);
+  if (task.result) lines.push(`- 当前/完成结果 (result)：${task.result}`);
+  if (task.blocker) lines.push(`- 阻塞原因 (blocker)：${task.blocker}`);
+  lines.push(`- 创建/更新时间：${task.createdAt} / ${task.updatedAt}`);
+
+  if (includeInstructions) {
+    lines.push(
+      '',
+      '【处理指引】',
+      `1. 请调用 task_update(taskId="${task.id}", status="accepted" 或 "in_progress") 接单并开始处理。`,
+      `2. 完成后调用 task_update(taskId="${task.id}", status="done", result="你的交付结果") 回填结果。`,
+      `3. 如遇阻塞，请调用 task_update(taskId="${task.id}", status="blocked", blocker="阻塞原因") 说明；需转交他人可调用 task_handoff(taskId="${task.id}", targetAssignee="对方昵称")。`
+    );
+  }
+  return lines.join('\n');
+}
+
+export function buildHandoffPackage({
+  task,
+  fromAssignee,
+  toAssignee,
+  note = '',
+  relatedMessages = [],
+  maxChars = HANDOFF_MAX_CHARS
+}) {
+  const limit = Math.max(1000, Number(maxChars) || HANDOFF_MAX_CHARS);
+  const nowStr = new Date().toISOString();
+  const headerLines = [
+    `📦【上下文交接包】#task-${task.id}「${task.title}」`,
+    `交接信息：${fromAssignee ? `@${fromAssignee}` : '未指派'} → @${toAssignee} | 时间：${nowStr}`
+  ];
+  if (note) {
+    headerLines.push(`交接备注：${note}`);
+  }
+  headerLines.push('', formatTaskCardText(task, { includeInstructions: false, heading: '=== 任务卡全文 ===' }));
+
+  const footer = [
+    '',
+    '=== 接单与回填指引 ===',
+    `你已被指派为 #task-${task.id} 的新负责人。请调用 task_update(taskId="${task.id}", status="accepted" 或 "in_progress") 接单推进，完成后用 task_update(taskId="${task.id}", status="done", result="...") 回填结果，遇阻用 status="blocked" 填写 blocker。`
+  ].join('\n');
+
+  const msgHeading = '\n\n=== 相关上下文消息 ===\n';
+  const baseHead = headerLines.join('\n');
+
+  // Ensure even the base card + footer fits within limit
+  const fixedLen = baseHead.length + msgHeading.length + footer.length;
+  if (fixedLen >= limit - 120) {
+    const notice = `\n\n⚠️（交接包总长度超过 ${limit} 字符上限，已截断较早历史消息与超长字段）`;
+    const budgetForHead = Math.max(200, limit - footer.length - notice.length);
+    const trimmedHead = baseHead.slice(0, budgetForHead);
+    const text = `${trimmedHead}${notice}${footer}`.slice(0, limit);
+    return {
+      text,
+      truncated: true,
+      totalMessages: relatedMessages.length,
+      includedMessages: 0,
+      droppedMessages: relatedMessages.length
+    };
+  }
+
+  const formattedLines = relatedMessages.map((m) => {
+    const tag =
+      m.senderType === 'human'
+        ? `[人类:${m.senderName}]`
+        : m.senderType === 'system'
+          ? '[系统]'
+          : `[AI:@${m.senderName}]`;
+    const body = formatMessageBodyForAgent(m, { includeExtracted: false });
+    return `#${m.seq} ${tag}: ${body}`;
+  });
+
+  const maxMsgCharsWithoutNotice = limit - fixedLen;
+  const fullMsgsBlock = formattedLines.length ? formattedLines.join('\n') : '（暂无相关历史消息）';
+
+  if (fullMsgsBlock.length <= maxMsgCharsWithoutNotice) {
+    const text = `${baseHead}${msgHeading}${fullMsgsBlock}${footer}`;
+    return {
+      text,
+      truncated: false,
+      totalMessages: relatedMessages.length,
+      includedMessages: relatedMessages.length,
+      droppedMessages: 0
+    };
+  }
+
+  // Over limit: drop oldest messages first and explicitly note truncation
+  const keptReversed = [];
+  let usedChars = 0;
+  const noticeReserve = 80;
+  const msgBudget = Math.max(0, maxMsgCharsWithoutNotice - noticeReserve);
+
+  for (let i = formattedLines.length - 1; i >= 0; i--) {
+    const line = formattedLines[i];
+    const addLen = keptReversed.length === 0 ? line.length : line.length + 1;
+    if (usedChars + addLen <= msgBudget) {
+      keptReversed.push(line);
+      usedChars += addLen;
+    } else if (keptReversed.length === 0 && msgBudget > 40) {
+      // Even the single newest message exceeds budget -> keep its truncated tail/head
+      keptReversed.push(`${line.slice(0, msgBudget - 10)}…(单条截断)`);
+      usedChars = keptReversed[0].length;
+      break;
+    } else {
+      break;
+    }
+  }
+
+  const kept = keptReversed.reverse();
+  const droppedCount = Math.max(0, formattedLines.length - kept.length);
+  const truncNotice =
+    droppedCount > 0
+      ? `⚠️（因交接包总长度控制在 ${limit} 字符内，已截断较早的 ${droppedCount} 条消息，仅保留最新 ${kept.length} 条）\n`
+      : `⚠️（因交接包总长度控制在 ${limit} 字符内，已截断超长消息正文）\n`;
+
+  const msgBody = kept.length > 0 ? kept.join('\n') : '（较早消息因超限已全部截断）';
+  let text = `${baseHead}${msgHeading}${truncNotice}${msgBody}${footer}`;
+  if (text.length > limit) {
+    const overflow = text.length - limit;
+    const clippedBody = msgBody.slice(0, Math.max(0, msgBody.length - overflow - 6)) + '…(截断)';
+    text = `${baseHead}${msgHeading}${truncNotice}${clippedBody}${footer}`.slice(0, limit);
+  }
+
+  return {
+    text,
+    truncated: true,
+    totalMessages: relatedMessages.length,
+    includedMessages: kept.length,
+    droppedMessages: droppedCount
+  };
 }

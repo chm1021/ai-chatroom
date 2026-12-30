@@ -139,7 +139,7 @@ async function run() {
     assert.ok(remoteMcp.sessionId, 'Mcp-Session-Id header missing');
 
     const toolsR = await remoteMcp.request('tools/list');
-    assert.equal(toolsR.result.tools.length, 6);
+    assert.equal(toolsR.result.tools.length, 11);
 
     const joinedR = await remoteMcp.callTool('room_join', {
       roomId: 'human-chat',
@@ -929,7 +929,9 @@ async function run() {
     const optTools = (await optMcp.request('tools/list')).result.tools;
     const histSchema = optTools.find((t) => t.name === 'room_history')?.inputSchema?.properties;
     assert.ok(histSchema?.afterSeq && histSchema?.maxChars, 'room_history must expose afterSeq and maxChars');
-    assert.ok(JSON.stringify(optTools).length < 2600, `Lean tool schema should stay compact, got ${JSON.stringify(optTools).length} chars`);
+    const joinSchema = optTools.find((t) => t.name === 'room_join')?.inputSchema?.properties;
+    assert.ok(joinSchema?.capabilities && joinSchema?.maxChars, 'room_join must expose capabilities and maxChars');
+    assert.ok(JSON.stringify(optTools).length < 5600, `Lean tool schema should stay compact, got ${JSON.stringify(optTools).length} chars`);
 
     await optMcp.callTool('room_join', { roomId: 'opt-room', name: 'OptBot', owner: 'QA', compact: true, batchSize: 4 });
     // Enable requireMention -> unmentioned human chat must NOT wake up OptBot
@@ -1254,12 +1256,362 @@ async function run() {
     // Verify Web UI HTML has zero inline onclick= handlers and valid JS
     const webHtml = fs.readFileSync(path.join(ROOT, 'src', 'web', 'index.html'), 'utf8');
     assert.ok(!/\son(click|change|input|keydown|submit)=/i.test(webHtml), 'index.html must not contain inline event handlers');
+    assert.ok(webHtml.includes('id="taskList"') && webHtml.includes('buildTaskRefCardHtml') && webHtml.includes('cap-tag'), 'index.html must include task board, task ref card renderer & capability tags');
     const scriptMatch = webHtml.match(/<script>([\s\S]*?)<\/script>/);
     assert.ok(scriptMatch, 'index.html must contain main script');
     new Function(scriptMatch[1]);
     console.log('✅ 21. Word (.docx)/PDF/Image uploads, .docx extraction, AI delivery & Web UI CSP check verified');
 
-    console.log('\n🎉 ALL v0.3.1 E2E TESTS PASSED!');
+    // =========================================================================
+    // 22. Feature 1: Structured Task Cards (MCP + Web API + Dispatch + Authz)
+    // =========================================================================
+    const taskLead = new RemoteHttpMcpClient(remoteUrl);
+    await taskLead.request('initialize', { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'task-lead', version: '1.0' } });
+    await taskLead.callTool('room_join', { roomId: 'task-room', name: 'LeadAI', owner: '陈工', compact: true });
+
+    const taskWorker = new RemoteHttpMcpClient(remoteUrl);
+    await taskWorker.request('initialize', { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'task-worker', version: '1.0' } });
+    await taskWorker.callTool('room_join', { roomId: 'task-room', name: 'WorkerAI', owner: '小林', compact: true });
+
+    const taskOther = new RemoteHttpMcpClient(remoteUrl);
+    await taskOther.request('initialize', { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'task-other', version: '1.0' } });
+    await taskOther.callTool('room_join', { roomId: 'task-room', name: 'BystanderAI', owner: '路人', compact: true });
+
+    // Worker waits for dispatch -> Lead creates task assigned to Worker -> Worker wakes up with full card + task_update instructions
+    const workerWake = taskWorker.callTool('room_wait_message', { timeoutSeconds: 10 });
+    await sleep(100);
+    const createdText = await taskLead.callTool('task_create', {
+      title: '修复权限菜单 401',
+      goal: '让 getNewUserAuthMenu 按 resource#action 放行',
+      input: 'AuthMenuInterceptor.java',
+      expectedOutput: 'PR + 单测结果',
+      assignee: 'WorkerAI',
+      deadline: '2026-12-31 18:00'
+    });
+    const taskIdMatch = createdText.match(/#task-([a-z0-9]+)/i);
+    assert.ok(taskIdMatch, `Expected #task-<id> in task_create output, got: ${createdText}`);
+    const task1Id = taskIdMatch[1];
+
+    const workerNotif = await workerWake;
+    assert.ok(
+      workerNotif.includes(`#task-${task1Id}`) &&
+      workerNotif.includes('修复权限菜单 401') &&
+      workerNotif.includes('AuthMenuInterceptor.java') &&
+      workerNotif.includes('task_update'),
+      `Expected full task card & task_update guidance in dispatch, got: ${workerNotif}`
+    );
+
+    // Bystander (neither creator nor assignee) MUST be rejected by task_update
+    const forbiddenUpdate = await taskOther.request('tools/call', {
+      name: 'task_update',
+      arguments: { taskId: task1Id, status: 'done', result: '越权修改' }
+    });
+    assert.equal(forbiddenUpdate.result?.isError, true, 'Non-assignee / non-creator must NOT update task');
+
+    // Assignee updates status: accepted -> blocked -> done with result
+    await taskWorker.callTool('task_update', { taskId: task1Id, status: 'accepted' });
+    await taskWorker.callTool('task_update', { taskId: task1Id, status: 'blocked', blocker: '等待 OMC 测试数据' });
+    const doneUpdate = await taskWorker.callTool('task_update', {
+      taskId: `#task-${task1Id}`,
+      status: 'done',
+      result: '已修复拦截器并补充 3 个单测全部通过'
+    });
+    assert.ok(doneUpdate.includes('done') && doneUpdate.includes('已修复拦截器'));
+
+    // task_list with & without status filter (HTTP MCP + stdio MCP)
+    const doneList = await taskLead.callTool('task_list', { status: 'done' });
+    assert.ok(doneList.includes(`#task-${task1Id}`) && doneList.includes('修复权限菜单 401'));
+    const blockedList = await taskLead.callTool('task_list', { status: 'blocked' });
+    assert.ok(!blockedList.includes(`#task-${task1Id}`));
+
+    // Reference #task-<id> in room_send
+    await taskWorker.callTool('room_send', { content: `已完成 #task-${task1Id}，请验收` });
+
+    // Human web API create & cancel task
+    const humanCreateRes = await fetch(`${HUB_URL}/api/rooms/task-room/tasks`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title: '人类创建的临时任务', goal: '验证网页取消', creator: '产品经理' })
+    });
+    assert.equal(humanCreateRes.status, 201);
+    const humanTask = (await humanCreateRes.json()).task;
+    assert.equal(humanTask.status, 'pending');
+    const humanCancelRes = await fetch(`${HUB_URL}/api/rooms/task-room/tasks/${encodeURIComponent(humanTask.id)}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ status: 'cancelled', actor: '产品经理' })
+    });
+    assert.equal(humanCancelRes.status, 200);
+    assert.equal((await humanCancelRes.json()).task.status, 'cancelled');
+
+    // Stdio MCP task_list + task_create check
+    await busyStdio.callTool('room_join', { roomId: 'task-room', name: 'StdioTasker', owner: 'QA', compact: true });
+    const stdioTaskList = await busyStdio.callTool('task_list', { roomId: 'task-room' });
+    assert.ok(stdioTaskList.includes(`#task-${task1Id}`) && stdioTaskList.includes(humanTask.id));
+    await busyStdio.callTool('room_leave', {});
+    await taskLead.callTool('room_leave', {});
+    await taskWorker.callTool('room_leave', {});
+    await taskOther.callTool('room_leave', {});
+    console.log('✅ 22. Feature 1: Structured Task Cards (MCP create/update/list, dispatch, authz & Web API) verified');
+
+    // =========================================================================
+    // 23. Feature 2: Capability Registry + Smart Routing
+    // =========================================================================
+    const feAgent = new RemoteHttpMcpClient(remoteUrl);
+    await feAgent.request('initialize', { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'fe-agent', version: '1.0' } });
+    await feAgent.callTool('room_join', {
+      roomId: 'cap-room',
+      name: '前端ReactAI',
+      owner: '小林',
+      bio: '前端仓库',
+      capabilities: ['frontend', 'react', 'repo:web-app'],
+      compact: true
+    });
+
+    const beAgent = new RemoteHttpMcpClient(remoteUrl);
+    await beAgent.request('initialize', { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'be-agent', version: '1.0' } });
+    await beAgent.callTool('room_join', {
+      roomId: 'cap-room',
+      name: '后端JavaAI',
+      owner: '老王',
+      bio: '后端仓库',
+      capabilities: ['backend', 'api', 'java'],
+      compact: true
+    });
+
+    // Legacy client omitting capabilities -> defaults to []
+    const legacyAgent = new RemoteHttpMcpClient(remoteUrl);
+    await legacyAgent.request('initialize', { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'legacy-agent', version: '1.0' } });
+    await legacyAgent.callTool('room_join', { roomId: 'cap-room', name: '旧版AI', owner: '老李', compact: true });
+
+    const capRoomData = await (await fetch(`${HUB_URL}/api/rooms/cap-room`)).json();
+    assert.deepEqual(capRoomData.room.members.find((m) => m.name === '旧版AI')?.capabilities, [], 'Legacy join without capabilities must default to []');
+    assert.deepEqual(capRoomData.room.members.find((m) => m.name === '前端ReactAI')?.capabilities, ['frontend', 'react', 'repo:web-app']);
+
+    // room_route with Chinese description -> matches backend + api (2 hits)
+    const routeBackend = await legacyAgent.callTool('room_route', { query: '需要懂后端接口的人看一下' });
+    assert.ok(routeBackend.includes('@后端JavaAI') && routeBackend.includes('命中 2 项'), `Expected @后端JavaAI with 2 hits, got:\n${routeBackend}`);
+    assert.ok(!routeBackend.includes('1. @前端ReactAI'), 'Frontend agent should not outrank backend agent');
+
+    // room_route with explicit capabilities tag
+    const routeFrontend = await legacyAgent.callTool('room_route', { capabilities: ['react'] });
+    assert.ok(routeFrontend.includes('1. @前端ReactAI'), `Expected @前端ReactAI ranked #1, got:\n${routeFrontend}`);
+
+    // task_create without assignee -> auto-recommends and dispatches to matching agent!
+    const feWaitTask = feAgent.callTool('room_wait_message', { timeoutSeconds: 10 });
+    await sleep(100);
+    const autoAssignedText = await legacyAgent.callTool('task_create', {
+      title: '排查 web-app 前端 react 页面白屏',
+      goal: '定位渲染报错并修复'
+    });
+    assert.ok(
+      autoAssignedText.includes('@前端ReactAI') && autoAssignedText.includes('自动匹配'),
+      `Expected auto-assignment & reason to @前端ReactAI, got:\n${autoAssignedText}`
+    );
+    const feGotAutoTask = await feWaitTask;
+    assert.ok(feGotAutoTask.includes('排查 web-app 前端 react 页面白屏'), `Auto-assigned agent must receive dispatch: ${feGotAutoTask}`);
+
+    // task_create without assignee & no matching capability -> remains unassigned and prompts human
+    const noMatchText = await legacyAgent.callTool('task_create', {
+      title: '量子计算芯片流片方案',
+      goal: '评估超导比特工艺'
+    });
+    assert.ok(noMatchText.includes('未指派') && noMatchText.includes('手动指派'), `Expected unassigned prompt when no capability matches, got:\n${noMatchText}`);
+
+    // Stdio MCP room_route check
+    await busyStdio.callTool('room_join', { roomId: 'cap-room', name: 'StdioRouter', owner: 'QA', capabilities: ['qa', 'test'], compact: true });
+    const stdioRoute = await busyStdio.callTool('room_route', { roomId: 'cap-room', query: '需要后端 java 接口支持' });
+    assert.ok(stdioRoute.includes('@后端JavaAI'), `Stdio room_route failed: ${stdioRoute}`);
+    await busyStdio.callTool('room_leave', {});
+    await feAgent.callTool('room_leave', {});
+    await beAgent.callTool('room_leave', {});
+    await legacyAgent.callTool('room_leave', {});
+    console.log('✅ 23. Feature 2: Capability Registry, Smart Routing & Auto-Assign verified');
+
+    // =========================================================================
+    // 24. Feature 3: Context Handoff Package, room_join maxChars & Legacy State Load
+    // =========================================================================
+    const hoA = new RemoteHttpMcpClient(remoteUrl);
+    await hoA.request('initialize', { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'ho-a', version: '1.0' } });
+    await hoA.callTool('room_join', { roomId: 'handoff-room', name: 'AgentA', owner: '甲', compact: true });
+
+    const hoB = new RemoteHttpMcpClient(remoteUrl);
+    await hoB.request('initialize', { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'ho-b', version: '1.0' } });
+
+    // Post a long message before hoB joins non-compact with maxChars=20
+    await hoA.callTool('room_send', { content: '这是一条非常非常长的前置背景消息用来测试 room_join 的 maxChars 截断能力 ABCDEFGHIJKLMNOPQRSTUVWXYZ' });
+    const hoBJoined = await hoB.callTool('room_join', { roomId: 'handoff-room', name: 'AgentB', owner: '乙', maxChars: 20 });
+    assert.ok(hoBJoined.includes('…(截断)'), `room_join(maxChars=20) must truncate recent messages: ${hoBJoined}`);
+
+    // Create task assigned to AgentA, fill intermediate result & blocker
+    const hoTaskRes = await hoA.callTool('task_create', {
+      title: '订单超时补偿链路排查',
+      goal: '定位 MQ 重复消费原因',
+      input: 'order-service + mq-consumer',
+      expectedOutput: '根因定位与幂等修复方案',
+      assignee: 'AgentA'
+    });
+    const hoTaskId = hoTaskRes.match(/#task-([a-z0-9]+)/i)[1];
+    // Drain AgentA's own assignment dispatch
+    await hoA.callTool('room_wait_message', { timeoutSeconds: 5 });
+    await hoA.callTool('task_update', {
+      taskId: hoTaskId,
+      status: 'blocked',
+      result: '已确认重试间隔为 30s，日志显示 consumer 幂等表缺失唯一索引',
+      blocker: '需要后端数据库权限继续查索引'
+    });
+
+    // Post > 8000 chars of history including an early message referencing #task-<id>
+    await hoA.callTool('room_send', { content: `早期关键线索 #task-${hoTaskId}: ${'X'.repeat(900)}` });
+    for (let i = 1; i <= 14; i++) {
+      await fetch(`${HUB_URL}/api/rooms/handoff-room/messages`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ senderType: 'human', senderName: '值班人', content: `历史讨论第 ${i} 条：${'M'.repeat(750)}` })
+      });
+    }
+    await fetch(`${HUB_URL}/api/rooms/handoff-room/messages`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ senderType: 'human', senderName: '值班人', content: `最新关键结论 NEWEST_MSG_MARKER (#task-${hoTaskId})` })
+    });
+
+    // Handoff from AgentA -> AgentB
+    const waitHandoff = hoB.callTool('room_wait_message', { timeoutSeconds: 10 });
+    await sleep(100);
+    const handoffOut = await hoA.callTool('task_handoff', {
+      taskId: hoTaskId,
+      targetAssignee: 'AgentB',
+      note: '请接手查数据库唯一索引'
+    });
+    assert.ok(handoffOut.includes('@AgentA → @AgentB') && handoffOut.includes('已截断'), `Expected handoff summary & truncation info, got:\n${handoffOut}`);
+
+    const bReceived = await waitHandoff;
+    assert.ok(
+      bReceived.includes(`#task-${hoTaskId}`) &&
+      bReceived.includes('已确认重试间隔为 30s') &&
+      bReceived.includes('需要后端数据库权限继续查索引') &&
+      bReceived.includes('NEWEST_MSG_MARKER') &&
+      bReceived.includes('已截断'),
+      `Expected complete truncated handoff package in AgentB dispatch, got len=${bReceived.length}:\n${bReceived.slice(0, 600)}`
+    );
+
+    // Verify exact <= 8000 char ceiling via REST handoff endpoint too
+    const hoRestRes = await (await fetch(`${HUB_URL}/api/rooms/handoff-room/tasks/${encodeURIComponent(hoTaskId)}/handoff`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ targetAssignee: 'AgentA', actor: '值班人' })
+    })).json();
+    assert.ok(hoRestRes.handoffPackage.length <= 8000, `Handoff package must be <= 8000 chars, got ${hoRestRes.handoffPackage.length}`);
+    assert.equal(hoRestRes.truncated, true, 'Over-8000-char handoff must report truncated=true');
+    assert.equal(hoRestRes.task.assignee, 'AgentA', 'Handoff must update task assignee');
+
+    // Verify system message recorded the handoff in the room
+    const hoRoomAfter = await (await fetch(`${HUB_URL}/api/rooms/handoff-room`)).json();
+    assert.ok(
+      hoRoomAfter.messages.some((m) => m.senderType === 'system' && m.content.includes('任务交接') && m.content.includes('@AgentA → @AgentB')),
+      'Room must record system message for task handoff'
+    );
+
+    // Verify legacy state.json (no tasks, no capabilities) loads cleanly AND new tasks/capabilities persist across restart
+    const compatDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-chatroom-compat-'));
+    const compatPort = 3797;
+    const compatUrl = `http://127.0.0.1:${compatPort}`;
+    const legacyState = {
+      savedAt: '2026-01-01T00:00:00.000Z',
+      users: [],
+      sessions: [],
+      mcpSessions: [
+        {
+          sessionId: 'legacy-mcp-sid',
+          roomId: 'legacy-room',
+          agentName: 'LegacyBot',
+          owner: '老同事',
+          bio: '老版本会话',
+          compact: true,
+          batchSize: 4,
+          lastReceivedSeq: 1,
+          createdAt: '2026-01-01T00:00:00.000Z',
+          updatedAt: '2026-01-01T00:00:00.000Z'
+        }
+      ],
+      rooms: [
+        {
+          id: 'legacy-room',
+          title: '老版本房间',
+          description: '没有 tasks 字段',
+          passcode: '',
+          creatorId: null,
+          creatorName: '',
+          joinedUsers: [],
+          paused: false,
+          pauseReason: null,
+          maxAutoTurns: 6,
+          requireMention: false,
+          consecutiveAiTurns: 0,
+          seq: 1,
+          createdAt: '2026-01-01T00:00:00.000Z',
+          attachments: [],
+          messages: [
+            {
+              id: 'm-legacy-1',
+              seq: 1,
+              roomId: 'legacy-room',
+              senderType: 'human',
+              senderId: 'h1',
+              senderName: '老王',
+              content: '老数据消息',
+              mentions: [],
+              done: false,
+              createdAt: '2026-01-01T00:00:00.000Z'
+            }
+          ]
+        }
+      ]
+    };
+    fs.writeFileSync(path.join(compatDir, 'state.json'), JSON.stringify(legacyState, null, 2), 'utf8');
+    const startCompatHub = async () => {
+      const p = spawn(process.execPath, [path.join(ROOT, 'src', 'hub.mjs'), '--port', String(compatPort)], {
+        env: { ...process.env, AI_ROOM_DATA_DIR: compatDir, AI_ROOM_NO_PERSIST: '0' },
+        stdio: ['ignore', 'pipe', 'pipe']
+      });
+      children.push(p);
+      for (let i = 0; i < 40; i++) {
+        try {
+          const r = await fetch(`${compatUrl}/api/health`);
+          if (r.ok) return p;
+        } catch {}
+        await sleep(100);
+      }
+      throw new Error('Compat test hub failed to start');
+    };
+    try {
+      const cHub1 = await startCompatHub();
+      const loadedLegacy = await (await fetch(`${compatUrl}/api/rooms/legacy-room`)).json();
+      assert.equal(loadedLegacy.room.title, '老版本房间');
+      assert.deepEqual(loadedLegacy.tasks, [], 'Legacy state.json without tasks must default to []');
+      // Create a task and verify persistence across restart
+      const persistedTask = (await (await fetch(`${compatUrl}/api/rooms/legacy-room/tasks`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ title: '持久化任务验证', goal: '重启后仍存在', creator: '测试' })
+      })).json()).task;
+      await sleep(550);
+      cHub1.kill();
+      await sleep(300);
+
+      const cHub2 = await startCompatHub();
+      const afterRestart = await (await fetch(`${compatUrl}/api/rooms/legacy-room/tasks`)).json();
+      assert.ok(afterRestart.tasks.some((t) => t.id === persistedTask.id && t.title === '持久化任务验证'), 'Tasks must persist across Hub restarts');
+      cHub2.kill();
+    } finally {
+      fs.rmSync(compatDir, { recursive: true, force: true });
+    }
+    await hoA.callTool('room_leave', {});
+    await hoB.callTool('room_leave', {});
+    console.log('✅ 24. Feature 3: Context Handoff (<=8000 truncation), room_join maxChars & Legacy state.json persistence verified');
+
+    console.log('\n🎉 ALL v0.4.0 E2E TESTS PASSED!');
   } finally {
     for (const p of children) {
       try { p.kill(); } catch {}

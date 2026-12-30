@@ -1611,62 +1611,75 @@
       color: rgba(255, 255, 255, 0.8);
     }
 
-    /* Message Quote / Reply Card & Jump Highlight */
-    .msg-quote-card {
+    /* Message Bubble Column & WeChat-Style Quoted Reply Pill */
+    .msg-bubble-col {
       display: flex;
       flex-direction: column;
-      gap: 2px;
-      margin: 0 0 9px;
-      padding: 7px 10px 7px 11px;
+      align-items: flex-start;
+      max-width: min(82%, 740px);
+      min-width: 0;
+    }
+    .msg-row.is-self .msg-bubble-col {
+      align-items: flex-end;
+    }
+    .msg-bubble-col > .msg-card {
+      max-width: 100%;
+    }
+    .msg-quote-card {
+      display: inline-flex;
+      align-items: baseline;
+      gap: 6px;
+      margin-top: 5px;
+      padding: 6px 11px;
+      max-width: 100%;
       border-radius: 10px;
-      border-left: 3px solid var(--accent);
+      border: 1px solid var(--border);
       background: var(--surface-secondary);
-      cursor: pointer;
-      transition: background-color 0.15s, border-color 0.15s, transform 0.15s;
+      color: var(--ink-secondary);
+      font-size: 12px;
+      line-height: 1.45;
       text-align: left;
-      width: 100%;
-      border-top: 1px solid var(--border-subtle);
-      border-right: 1px solid var(--border-subtle);
-      border-bottom: 1px solid var(--border-subtle);
+      cursor: pointer;
+      transition: background-color 0.15s, border-color 0.15s, color 0.15s;
+    }
+    [data-theme="dark"] .msg-quote-card {
+      background: rgba(255, 255, 255, 0.05);
+      border-color: rgba(255, 255, 255, 0.09);
     }
     .msg-quote-card:hover {
       background: var(--surface-hover);
-      border-left-color: var(--accent-hover);
+      border-color: var(--accent-ring);
+      color: var(--ink);
     }
     .msg-quote-head {
-      display: flex;
-      align-items: center;
-      gap: 6px;
-      font-size: 11px;
+      display: inline-flex;
+      align-items: baseline;
+      gap: 4px;
+      font-size: 11.5px;
       font-weight: 600;
-      color: var(--accent);
-      line-height: 1.3;
+      color: var(--ink-secondary);
+      white-space: nowrap;
+      flex-shrink: 0;
     }
     .msg-quote-seq {
       font-family: var(--font-mono);
       font-size: 10.5px;
-      opacity: 0.8;
+      color: var(--ink-tertiary);
+      font-weight: 500;
     }
     .msg-quote-snippet {
       font-size: 12px;
       line-height: 1.45;
-      color: var(--ink-secondary);
+      color: var(--ink-tertiary);
       display: -webkit-box;
       -webkit-line-clamp: 2;
       -webkit-box-orient: vertical;
       overflow: hidden;
       word-break: break-word;
     }
-    .msg-card.self .msg-quote-card {
-      background: rgba(255, 255, 255, 0.16);
-      border-color: rgba(255, 255, 255, 0.22);
-      border-left-color: rgba(255, 255, 255, 0.86);
+    .msg-quote-card:hover .msg-quote-snippet {
+      color: var(--ink-secondary);
     }
-    .msg-card.self .msg-quote-card:hover {
-      background: rgba(255, 255, 255, 0.24);
-    }
-    .msg-card.self .msg-quote-head { color: #ffffff; }
-    .msg-card.self .msg-quote-snippet { color: rgba(255, 255, 255, 0.88); }
 
     @keyframes quoteJumpFlash {
       0% { box-shadow: 0 0 0 0 var(--accent-glow), var(--shadow-md); border-color: var(--accent); }
@@ -3511,6 +3524,216 @@
       border: 1px solid var(--lg-border);
       box-shadow: var(--shadow-xs), var(--lg-rim);
     }
+
+    /* =========================================================================
+       Capability Tags, Right-Sidebar Task Board & Inline Task Reference Cards
+       ========================================================================= */
+    .sidebar-right-scroll {
+      flex: 1;
+      min-height: 0;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+    }
+    .sidebar-right-scroll .member-list {
+      flex: 0 0 auto;
+      overflow-y: visible;
+    }
+    .member-caps {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 4px;
+      margin-top: 6px;
+    }
+    .cap-tag {
+      display: inline-flex;
+      align-items: center;
+      padding: 1px 7px;
+      border-radius: var(--radius-pill);
+      font-size: 10.5px;
+      font-weight: 500;
+      font-family: var(--font-mono);
+      background: var(--accent-soft);
+      color: var(--accent);
+      border: 1px solid var(--accent-ring);
+      max-width: 100%;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .task-section-head {
+      border-top: 1px solid var(--border);
+      margin-top: 2px;
+    }
+    .task-list {
+      padding: 10px 12px 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .task-group {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .task-group-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--ink-tertiary);
+      padding: 0 2px;
+    }
+    .task-card {
+      width: 100%;
+      text-align: left;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 9px 11px;
+      cursor: pointer;
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+      color: var(--ink);
+      box-shadow: var(--shadow-xs);
+      transition: transform 0.16s var(--ease-spring), border-color 0.16s, box-shadow 0.16s;
+    }
+    .task-card:hover {
+      border-color: var(--accent);
+      box-shadow: var(--shadow-sm);
+      transform: translateY(-1px);
+    }
+    .task-card-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+    }
+    .task-id-pill {
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      font-weight: 600;
+      color: var(--accent);
+    }
+    .task-card-title {
+      font-size: 12.5px;
+      font-weight: 600;
+      color: var(--ink);
+      line-height: 1.4;
+      word-break: break-word;
+    }
+    .task-card-meta {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      font-size: 11px;
+      color: var(--ink-secondary);
+      flex-wrap: wrap;
+    }
+    .task-status-badge {
+      display: inline-flex;
+      align-items: center;
+      padding: 1px 7px;
+      border-radius: var(--radius-pill);
+      font-size: 10.5px;
+      font-weight: 600;
+      white-space: nowrap;
+    }
+    .task-st-pending { background: var(--surface-secondary); color: var(--ink-secondary); }
+    .task-st-accepted { background: var(--teal-soft); color: var(--teal-ink); }
+    .task-st-in_progress { background: var(--accent-soft); color: var(--accent); }
+    .task-st-blocked { background: var(--red-soft); color: var(--red-ink); }
+    .task-st-done { background: var(--green-soft); color: var(--green-ink); }
+    .task-st-cancelled { background: var(--surface-secondary); color: var(--ink-tertiary); text-decoration: line-through; }
+
+    /* Inline clickable #task-<id> card inside chat messages */
+    .task-ref-card {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 3px 9px;
+      margin: 1px 2px;
+      border-radius: 10px;
+      border: 1px solid var(--accent-ring);
+      background: var(--accent-soft);
+      color: var(--ink);
+      font-size: 12px;
+      font-weight: 500;
+      line-height: 1.35;
+      cursor: pointer;
+      vertical-align: middle;
+      max-width: 100%;
+      transition: background-color 0.15s, border-color 0.15s, transform 0.15s var(--ease-spring);
+    }
+    .task-ref-card:hover {
+      background: var(--accent-soft-strong);
+      border-color: var(--accent);
+      transform: translateY(-1px);
+    }
+    .task-ref-id {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 700;
+      color: var(--accent);
+      white-space: nowrap;
+    }
+    .task-ref-title {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      max-width: 220px;
+    }
+    .task-ref-assignee {
+      font-size: 11px;
+      color: var(--ink-secondary);
+      white-space: nowrap;
+    }
+
+    .task-detail-meta {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px;
+      padding: 10px 12px;
+      border-radius: 12px;
+      background: var(--surface-secondary);
+      font-size: 12px;
+      color: var(--ink-secondary);
+    }
+    .task-detail-meta strong { color: var(--ink); font-weight: 600; }
+    .task-detail-section {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    .task-detail-label {
+      font-size: 11.5px;
+      font-weight: 600;
+      color: var(--ink-tertiary);
+    }
+    .task-detail-box {
+      background: var(--bg-canvas);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 9px 11px;
+      font-size: 12.5px;
+      color: var(--ink);
+      white-space: pre-wrap;
+      word-break: break-word;
+      line-height: 1.55;
+    }
+    .task-detail-box.is-blocker {
+      border-color: rgba(239, 68, 68, 0.28);
+      background: var(--red-soft);
+      color: var(--red-ink);
+    }
+    .task-detail-box.is-result {
+      border-color: rgba(16, 185, 129, 0.28);
+      background: var(--green-soft);
+    }
   </style>
 </head>
 <body>
@@ -3795,14 +4018,25 @@
         <div class="human-pills" id="humanList"></div>
       </div>
 
-      <div class="sidebar-right-head">
-        <span>在线智能体 (<span id="memberCount">0</span>)</span>
-        <button class="btn btn-sm" id="btnQuickInvite">
-          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M12 5v14"/><path d="M5 12h14"/></svg>
-          接入
-        </button>
+      <div class="sidebar-right-scroll">
+        <div class="sidebar-right-head">
+          <span>在线智能体 (<span id="memberCount">0</span>)</span>
+          <button class="btn btn-sm" id="btnQuickInvite" type="button">
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M12 5v14"/><path d="M5 12h14"/></svg>
+            接入
+          </button>
+        </div>
+        <div class="member-list" id="memberList"></div>
+
+        <div class="sidebar-right-head task-section-head">
+          <span>任务卡 (<span id="taskCount">0</span>)</span>
+          <button class="btn btn-sm btn-primary" id="btnOpenCreateTask" type="button">
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M12 5v14"/><path d="M5 12h14"/></svg>
+            新建任务
+          </button>
+        </div>
+        <div class="task-list" id="taskList"></div>
       </div>
-      <div class="member-list" id="memberList"></div>
     </aside>
   </div>
 
@@ -4115,6 +4349,73 @@
     </div>
   </div>
 
+  <!-- Modal: Create Structured Task Card -->
+  <div class="modal-backdrop" id="modalCreateTask">
+    <div class="modal" role="dialog" aria-modal="true" aria-label="新建结构化任务卡" style="max-width: 520px;">
+      <div class="modal-header">
+        <h3>新建结构化任务卡</h3>
+        <button class="btn btn-sm btn-ghost" data-close="modalCreateTask" type="button">关闭</button>
+      </div>
+      <div class="modal-body">
+        <div class="auth-error" id="createTaskError"></div>
+        <div class="field">
+          <label>任务标题 *</label>
+          <input id="taskTitleInput" maxlength="100" placeholder="例如：排查权限接口 401 问题" />
+        </div>
+        <div class="field">
+          <label>目标 (goal)</label>
+          <textarea id="taskGoalInput" rows="2" placeholder="期望达成的目标，留空指派人时也会用于自动匹配成员能力"></textarea>
+        </div>
+        <div class="field">
+          <label>输入 / 背景 (input)</label>
+          <textarea id="taskInputField" rows="2" placeholder="相关接口、仓库路径、复现步骤或前置上下文（可选）"></textarea>
+        </div>
+        <div class="field">
+          <label>期望输出 (expectedOutput)</label>
+          <textarea id="taskExpectedOutputInput" rows="2" placeholder="希望产出的结论、代码改动或文档格式（可选）"></textarea>
+        </div>
+        <div class="inline-row" style="gap: 10px;">
+          <div class="field" style="flex: 1;">
+            <label>指派给 (assignee)</label>
+            <select id="taskAssigneeSelect">
+              <option value="">自动按能力匹配推荐（无匹配则待指派）</option>
+            </select>
+          </div>
+          <div class="field" style="flex: 1;">
+            <label>截止时间 (deadline，可选)</label>
+            <input id="taskDeadlineInput" maxlength="40" placeholder="例如：2026-12-31 18:00" />
+          </div>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn" data-close="modalCreateTask" type="button">取消</button>
+        <button class="btn btn-primary" id="btnCreateTaskConfirm" type="button">创建任务</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Task Detail -->
+  <div class="modal-backdrop" id="modalTaskDetail">
+    <div class="modal" role="dialog" aria-modal="true" aria-label="任务卡详情" style="max-width: 560px;">
+      <div class="modal-header">
+        <div style="display:flex;align-items:center;gap:8px;min-width:0;">
+          <span class="task-id-pill" id="taskDetailIdBadge">#task-</span>
+          <h3 id="taskDetailTitle" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">任务详情</h3>
+          <span class="task-status-badge" id="taskDetailStatusBadge">pending</span>
+        </div>
+        <button class="btn btn-sm btn-ghost" data-close="modalTaskDetail" type="button">关闭</button>
+      </div>
+      <div class="modal-body" id="taskDetailBody" style="max-height: 62vh; overflow-y: auto;"></div>
+      <div class="modal-footer" style="justify-content: space-between;">
+        <button class="btn btn-sm" id="btnTaskInsertRef" type="button">插入引用到输入框</button>
+        <div style="display:flex;gap:8px;">
+          <button class="btn btn-soft-danger" id="btnTaskCancel" type="button">取消任务</button>
+          <button class="btn btn-primary" data-close="modalTaskDetail" type="button">关闭</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <script>
     const AVATAR_COLORS = ['#2563eb', '#10b981', '#8b5cf6', '#f59e0b', '#06b6d4', '#e11d48', '#4f46e5', '#059669'];
     function getAvatarColor(seed) {
@@ -4145,6 +4446,9 @@
       currentRoomId: null,
       currentRoom: null,
       messages: [],
+      tasks: [],
+      tasksVersion: 0,
+      activeTaskId: null,
       pendingAttachments: [],
       replyQuote: null,
       eventSource: null,
@@ -4159,6 +4463,7 @@
         mdCache: new Map(),
         mdMembersKey: '',
         animatedIds: new Set(),
+        thinkingKey: '',
         startIdx: -1,
         endIdx: -1,
         rafId: null,
@@ -4403,7 +4708,45 @@
         return `${pre}${stash(`<span class="mention-chip">${tok}</span>`)}`;
       });
 
+      s = s.replace(/(^|[^a-zA-Z0-9._-])#task-([a-zA-Z0-9_-]+)/gi, (_, pre, rawId) => {
+        return `${pre}${stash(buildTaskRefCardHtml(rawId))}`;
+      });
+
       return s.replace(/\u0000MDTOK(\d+)\u0000/g, (_, idx) => tokens[Number(idx)] || '');
+    }
+
+    const TASK_STATUS_ORDER = ['in_progress', 'accepted', 'pending', 'blocked', 'done', 'cancelled'];
+    const TASK_STATUS_LABELS = {
+      pending: '待接单',
+      accepted: '已接单',
+      in_progress: '进行中',
+      blocked: '已阻塞',
+      done: '已完成',
+      cancelled: '已取消'
+    };
+
+    function findTaskById(rawId) {
+      const clean = String(rawId || '').trim().replace(/^#?task-/i, '').toLowerCase();
+      if (!clean) return null;
+      return (state.tasks || []).find((t) => String(t.id || '').toLowerCase() === clean) || null;
+    }
+
+    function buildTaskRefCardHtml(rawId) {
+      const task = findTaskById(rawId);
+      const idText = task ? task.id : String(rawId || '').trim();
+      if (!task) {
+        return `<button type="button" class="task-ref-card" data-open-task="${escapeHtml(idText)}" title="查看任务卡 #task-${escapeHtml(idText)}"><span class="task-ref-id">#task-${escapeHtml(idText)}</span></button>`;
+      }
+      const stLabel = TASK_STATUS_LABELS[task.status] || task.status;
+      const assigneePart = task.assignee ? `<span class="task-ref-assignee">@${escapeHtml(task.assignee)}</span>` : '';
+      return `<button type="button" class="task-ref-card" data-open-task="${escapeHtml(task.id)}" title="点击查看任务详情：${escapeHtml(task.title)}"><span class="task-ref-id">#task-${escapeHtml(task.id)}</span><span class="task-ref-title">${escapeHtml(task.title)}</span><span class="task-status-badge task-st-${escapeHtml(task.status)}">${escapeHtml(stLabel)}</span>${assigneePart}</button>`;
+    }
+
+    function formatSystemTextWithTasks(rawText) {
+      const escaped = escapeHtml(rawText);
+      return escaped.replace(/(^|[^a-zA-Z0-9._-])#task-([a-zA-Z0-9_-]+)/gi, (_, pre, rawId) => {
+        return `${pre}${buildTaskRefCardHtml(rawId)}`;
+      });
     }
 
     function splitTableCells(line) {
@@ -4772,6 +5115,8 @@
       state.currentRoomId = null;
       state.currentRoom = null;
       state.messages = [];
+      state.tasks = [];
+      state.tasksVersion++;
       $('connState').textContent = '○ 未进房';
       $('connState').style.color = 'var(--ink-tertiary)';
       renderNoRoomStage();
@@ -4787,6 +5132,8 @@
       $('humanList').innerHTML = '<span style="font-size:12px;color:var(--ink-tertiary);">请先创建或加入一个空间</span>';
       $('memberCount').textContent = '0';
       $('memberList').innerHTML = `<div class="empty-sidebar-hint">加入或创建空间后，可查看在线成员与 AI 协作状态。</div>`;
+      $('taskCount').textContent = '0';
+      $('taskList').innerHTML = `<div class="empty-sidebar-hint">进入空间后可查看或创建结构化任务卡。</div>`;
       $('messages').innerHTML = `<div class="hero-empty">
         <div class="hero-badge-pill">
           <span class="hero-badge-dot"></span>
@@ -4976,6 +5323,10 @@
         state.sseBackoffMs = 1000;
         const data = JSON.parse(e.data);
         state.currentRoom = data.room;
+        if (Array.isArray(data.tasks)) {
+          state.tasks = data.tasks;
+          state.tasksVersion++;
+        }
         $('connState').textContent = '● 实时在线';
         $('connState').style.color = 'var(--green)';
         $('roomTopbar').style.display = 'flex';
@@ -4994,6 +5345,7 @@
             }
           }
           scheduleHeaderAndTelemetryRender();
+          renderTasks();
           updateConnectSnippets();
         } else {
           state.lastRenderedRoomId = roomId;
@@ -5049,6 +5401,25 @@
         }
       });
 
+      es.addEventListener('task_updated', (e) => {
+        if (connectToken !== state.sseConnectSeq) return;
+        const payload = JSON.parse(e.data);
+        if (Array.isArray(payload?.tasks)) {
+          state.tasks = payload.tasks;
+        } else if (payload?.task) {
+          const idx = state.tasks.findIndex((t) => t.id === payload.task.id);
+          if (idx !== -1) state.tasks[idx] = payload.task;
+          else state.tasks.push(payload.task);
+        }
+        state.tasksVersion++;
+        state.vlist.mdCache.clear();
+        renderTasks();
+        syncVirtualWindow({ force: true });
+        if (state.activeTaskId && $('modalTaskDetail').classList.contains('open')) {
+          renderTaskDetailModalContent(state.activeTaskId);
+        }
+      });
+
       es.onerror = () => {
         if (connectToken !== state.sseConnectSeq) return;
         // Close immediately and reconnect with a fresh one-time SSE ticket + afterSeq
@@ -5078,6 +5449,7 @@
         return;
       }
       renderHeaderAndMembers();
+      renderTasks();
       renderMessages();
       renderTelemetryChart();
       updateConnectSnippets();
@@ -5330,6 +5702,9 @@
                   <div>主人 · ${escapeHtml(m.owner || '未知')}</div>
                   <div style="margin-top:2px;">${st.text}</div>
                   ${m.bio ? `<div class="member-bio">${escapeHtml(m.bio)}</div>` : ''}
+                  ${Array.isArray(m.capabilities) && m.capabilities.length > 0
+                    ? `<div class="member-caps">${m.capabilities.map((c) => `<span class="cap-tag">${escapeHtml(c)}</span>`).join('')}</div>`
+                    : ''}
                 </div>
                 <div class="member-footer">
                   <span>${escapeHtml(m.configSummary || '')}</span>
@@ -5352,7 +5727,7 @@
         );
       }
       $('quickMentions').innerHTML = chips.join('');
-      renderThinkingIndicator();
+      renderThinkingIndicator({ allowAutoScroll: true });
     }
 
     const AGENT_GRADIENTS = [
@@ -5420,6 +5795,7 @@
       state.vlist.mdCache.clear();
       state.vlist.mdMembersKey = '';
       state.vlist.animatedIds.clear();
+      state.vlist.thinkingKey = '';
       state.vlist.startIdx = -1;
       state.vlist.endIdx = -1;
       state.vlist.loadingServerHistory = false;
@@ -5487,7 +5863,7 @@
     function getMembersCacheKey() {
       const targets = getMentionableTargets({ includeSelf: true });
       const myName = String(state.user?.displayName || '').trim().toLowerCase();
-      return `${myName}\0` + targets.map((t) => `${t.name}:${t.kind}`).sort().join('\u0000');
+      return `${myName}\0v${state.tasksVersion}\0` + targets.map((t) => `${t.name}:${t.kind}`).sort().join('\u0000');
     }
 
     const QUOTE_LINE_RE = /^> \[引用 #(\d+) \| ([^\]]+)\] ([^\n]*)(?:\n+([\s\S]*))?$/;
@@ -5560,8 +5936,9 @@
       if (!quote) return '';
       return `<button class="msg-quote-card" type="button" data-jump-seq="${escapeHtml(String(quote.seq))}" title="点击跳转到原消息 #${escapeHtml(String(quote.seq))}">
         <span class="msg-quote-head">
-          <span>↩ 引用 ${escapeHtml(quote.senderName)}</span>
+          <span>${escapeHtml(quote.senderName)}</span>
           <span class="msg-quote-seq">#${escapeHtml(String(quote.seq))}</span>
+          <span>:</span>
         </span>
         <span class="msg-quote-snippet">${escapeHtml(quote.snippet)}</span>
       </button>`;
@@ -5681,7 +6058,7 @@
         const sysCls = txt.includes('[DONE]') || txt.includes('✅')
           ? 'sys-done'
           : (txt.includes('⚠️') || txt.includes('⏸️') ? 'sys-warn' : '');
-        return `<div class="msg-system-wrap${noAnimCls}"><div class="msg-system ${sysCls}">${escapeHtml(txt)}</div></div>`;
+        return `<div class="msg-system-wrap${noAnimCls}"><div class="msg-system ${sysCls}">${formatSystemTextWithTasks(txt)}</div></div>`;
       }
       const isHuman = msg.senderType === 'human';
       const isSelf = isSelfMessage(msg);
@@ -5708,7 +6085,7 @@
           <svg width="11.5" height="11.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="14" height="14" x="8" y="8" rx="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg>
           复制
         </button>
-        ${!isSelf ? `<button class="msg-act-btn" type="button" data-mention="${escapeHtml(msg.senderName)}" title="点名回复">
+        ${!isSelf ? `<button class="msg-act-btn" type="button" data-mention="${escapeHtml(msg.senderName)}" data-reply-msg="${escapeHtml(msg.id)}" title="回复并引用此消息">
           <svg width="11.5" height="11.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 17 4 12 9 7"/><path d="M20 18v-2a4 4 0 0 0-4-4H4"/></svg>
           @回复
         </button>` : ''}
@@ -5722,21 +6099,23 @@
       return `
         <div class="msg-row ${isSelf ? 'is-self' : ''}${noAnimCls}">
           ${leftAvatar}
-          <div class="msg-card ${cardClass} liquid-reactive" ${!isHuman ? `style="--agent-accent:${agentTheme.accent};"` : ''}>
-            ${actionsHtml}
-            <div class="msg-header">
-              <span class="msg-sender">${isHuman ? '' : '@'}${escapeHtml(msg.senderName)}</span>
-              <span class="adapter-tag tag-${escapeHtml(adapter)}">${roleLabel}</span>
-              ${msg.senderOwner ? `<span class="msg-owner">· ${escapeHtml(msg.senderOwner)}</span>` : ''}
-              <span class="msg-time">${formatTime(msg.createdAt)}</span>
+          <div class="msg-bubble-col">
+            <div class="msg-card ${cardClass} liquid-reactive" ${!isHuman ? `style="--agent-accent:${agentTheme.accent};"` : ''}>
+              ${actionsHtml}
+              <div class="msg-header">
+                <span class="msg-sender">${isHuman ? '' : '@'}${escapeHtml(msg.senderName)}</span>
+                <span class="adapter-tag tag-${escapeHtml(adapter)}">${roleLabel}</span>
+                ${msg.senderOwner ? `<span class="msg-owner">· ${escapeHtml(msg.senderOwner)}</span>` : ''}
+                <span class="msg-time">${formatTime(msg.createdAt)}</span>
+              </div>
+              <div class="msg-body-wrap${collapsed ? ' is-collapsed' : ''}">
+                <div class="msg-body">${bodyHtml}</div>
+                ${collapsed ? '<div class="msg-collapse-fade"></div>' : ''}
+              </div>
+              ${showCollapseBar ? buildCollapseBarHtml(msg, collapsed) : ''}
+              ${buildAttachmentsHtml(msg.attachments)}
             </div>
             ${buildQuoteCardHtml(quote)}
-            <div class="msg-body-wrap${collapsed ? ' is-collapsed' : ''}">
-              <div class="msg-body">${bodyHtml}</div>
-              ${collapsed ? '<div class="msg-collapse-fade"></div>' : ''}
-            </div>
-            ${showCollapseBar ? buildCollapseBarHtml(msg, collapsed) : ''}
-            ${buildAttachmentsHtml(msg.attachments)}
           </div>
         </div>
       `;
@@ -5824,16 +6203,24 @@
       }
     }
 
-    function renderThinkingIndicator() {
+    function renderThinkingIndicator({ allowAutoScroll = false } = {}) {
       const container = $('messages');
       if (!container) return;
-      const wasNearBottom = container.scrollHeight - container.scrollTop - container.clientHeight < 220;
-      const prev = container.querySelector('#liveThinkingRow');
       const thinkingAgents = (state.currentRoom?.members || []).filter((m) => m.status === 'thinking');
+      const nextKey = thinkingAgents.map((m) => m.name).join('\u0000');
+      const prev = container.querySelector('#liveThinkingRow');
+
       if (thinkingAgents.length === 0) {
+        state.vlist.thinkingKey = '';
         if (prev) prev.remove();
         return;
       }
+      if (prev && state.vlist.thinkingKey === nextKey) {
+        return;
+      }
+
+      const wasNearBottom = allowAutoScroll && (container.scrollHeight - container.scrollTop - container.clientHeight < 140);
+      state.vlist.thinkingKey = nextKey;
       const first = thinkingAgents[0];
       const theme = getAgentTheme(first.name);
       const label = thinkingAgents.map((m) => `@${m.name}`).join('、');
@@ -5937,11 +6324,9 @@
       }
 
       const { topWrap, topSpacer, itemsEl, bottomSpacer } = ensureVirtualShell(container);
-      updateServerHistoryBanner(topWrap);
+      if (force) updateServerHistoryBanner(topWrap);
 
-      const wasAtBottom = container.scrollHeight - container.scrollTop - container.clientHeight < 64;
       const effectivePin = pinToBottom;
-
       const offsets = computePrefixOffsets(messages);
       const totalHeight = offsets[messages.length];
       const listOriginY = topSpacer.offsetTop;
@@ -5955,12 +6340,33 @@
       let endIdx = findIndexAtOffset(offsets, viewBottom + VLIST_OVERSCAN_PX) + 1;
       startIdx = Math.max(0, startIdx - VLIST_MIN_OVERSCAN_ITEMS);
       endIdx = Math.min(messages.length, endIdx + VLIST_MIN_OVERSCAN_ITEMS);
-      if (effectivePin || wasAtBottom) {
+      if (effectivePin) {
         endIdx = messages.length;
       }
 
-      const rangeChanged = force || startIdx !== state.vlist.startIdx || endIdx !== state.vlist.endIdx;
-      if (rangeChanged) {
+      const rangeChanged = startIdx !== state.vlist.startIdx || endIdx !== state.vlist.endIdx;
+      // Fast path during smooth scrolling: if the mounted window hasn't changed, touch zero DOM
+      if (!force && !effectivePin && !rangeChanged) {
+        updateScrollBottomBtn();
+        return;
+      }
+
+      // Capture visible DOM anchor before mutating items/spacers so viewport stays pixel-locked
+      let anchorEl = null;
+      let anchorTopBefore = 0;
+      if (!effectivePin && itemsEl.children.length > 0) {
+        const cTop = container.getBoundingClientRect().top;
+        for (const child of itemsEl.children) {
+          const rect = child.getBoundingClientRect();
+          if (rect.bottom > cTop + 4) {
+            anchorEl = child;
+            anchorTopBefore = rect.top;
+            break;
+          }
+        }
+      }
+
+      if (force || rangeChanged) {
         const existingMap = new Map();
         for (const child of [...itemsEl.children]) {
           existingMap.set(child.dataset.msgId, child);
@@ -5999,9 +6405,8 @@
       topSpacer.style.height = `${offsets[startIdx]}px`;
       bottomSpacer.style.height = `${Math.max(0, totalHeight - offsets[endIdx])}px`;
 
-      // Measure mounted rows, finalize auto-collapse detection, and preserve scroll anchor
+      // Measure mounted rows (subpixel-accurate for Windows 125%/150% DPI) and finalize collapse detection
       let heightsChanged = false;
-      let deltaAbove = 0;
       for (const node of itemsEl.children) {
         const idx = Number(node.dataset.vidx);
         const msg = messages[idx];
@@ -6020,35 +6425,37 @@
           }
         }
 
-        const actualH = Math.ceil(node.offsetHeight);
+        const rawH = node.getBoundingClientRect().height;
+        const actualH = Math.round(rawH * 10) / 10;
         if (actualH > 0) {
           const prevH = offsets[idx + 1] - offsets[idx];
-          if (Math.abs(actualH - prevH) >= 1) {
+          if (Math.abs(actualH - prevH) >= 0.5) {
             state.vlist.heights.set(msg.id, actualH);
             heightsChanged = true;
-            if (!pinToBottom && offsets[idx] < viewTop) {
-              deltaAbove += (actualH - prevH);
-            }
           } else if (!state.vlist.heights.has(msg.id)) {
             state.vlist.heights.set(msg.id, actualH);
           }
         }
       }
 
-      renderThinkingIndicator();
-
       if (heightsChanged) {
         const nextOffsets = computePrefixOffsets(messages);
         const nextTotal = nextOffsets[messages.length];
         topSpacer.style.height = `${nextOffsets[startIdx]}px`;
         bottomSpacer.style.height = `${Math.max(0, nextTotal - nextOffsets[endIdx])}px`;
-        if (effectivePin) {
-          container.scrollTop = container.scrollHeight;
-        } else if (deltaAbove !== 0 && !wasAtBottom) {
-          container.scrollTop += deltaAbove;
-        }
-      } else if (effectivePin) {
+      }
+
+      if (force) {
+        renderThinkingIndicator({ allowAutoScroll: false });
+      }
+
+      if (effectivePin) {
         container.scrollTop = container.scrollHeight;
+      } else if (anchorEl && anchorEl.isConnected) {
+        const drift = anchorEl.getBoundingClientRect().top - anchorTopBefore;
+        if (Math.abs(drift) >= 0.5) {
+          container.scrollTop += drift;
+        }
       }
 
       updateScrollBottomBtn();
@@ -6135,6 +6542,11 @@
           const keptPasscode = data.room.passcode !== undefined ? data.room.passcode : state.currentRoom?.passcode;
           state.currentRoom = { ...data.room, passcode: keptPasscode };
         }
+        if (Array.isArray(data?.tasks)) {
+          state.tasks = data.tasks;
+          state.tasksVersion++;
+          renderTasks();
+        }
       } catch (err) {
         showToast('加载更早消息失败：' + err.message, 'error');
       } finally {
@@ -6186,6 +6598,11 @@
         if (data?.room) {
           const keptPasscode = data.room.passcode !== undefined ? data.room.passcode : state.currentRoom?.passcode;
           state.currentRoom = { ...data.room, passcode: keptPasscode };
+        }
+        if (Array.isArray(data?.tasks)) {
+          state.tasks = data.tasks;
+          state.tasksVersion++;
+          renderTasks();
         }
         const incoming = Array.isArray(data?.messages) ? data.messages : [];
         if (incoming.length > 0) {
@@ -6428,6 +6845,10 @@
     document.addEventListener('click', (e) => {
       const mentionBtn = e.target.closest('[data-mention]');
       if (mentionBtn) {
+        if (mentionBtn.dataset.replyMsg) {
+          const found = state.messages.find((m) => m.id === mentionBtn.dataset.replyMsg);
+          if (found) setReplyQuote(found);
+        }
         insertMention(mentionBtn.dataset.mention);
         return;
       }
@@ -6770,6 +7191,11 @@
     };
 
     $('messages').addEventListener('click', async (e) => {
+      const taskRefBtn = e.target.closest('[data-open-task]');
+      if (taskRefBtn) {
+        openTaskDetailModal(taskRefBtn.dataset.openTask);
+        return;
+      }
       const jumpQuoteBtn = e.target.closest('[data-jump-seq]');
       if (jumpQuoteBtn) {
         jumpToMessageSeq(jumpQuoteBtn.dataset.jumpSeq);
@@ -6854,6 +7280,7 @@
       );
       if (state.currentRoom) {
         items.push(
+          { group: '快捷操作', title: '新建结构化任务卡', hint: 'Task', keywords: 'task create 任务 新建 指派', action: openCreateTaskModal },
           { group: '快捷操作', title: '邀请同事 / 接入 AI 指引', hint: 'MCP', keywords: 'invite connect mcp codex claude 接入 邀请', action: openConnectModal },
           { group: '快捷操作', title: state.currentRoom.paused ? '恢复 AI 自动接力' : '暂停 AI 自动接力', hint: 'Relay', keywords: 'pause resume 暂停 恢复 接力', action: () => $('btnTogglePause').click() },
           { group: '快捷操作', title: state.currentRoom.requireMention ? '关闭「仅@触发」模式' : '开启「仅@触发」模式（省 Token）', hint: 'Mention', keywords: 'mention 仅@ 省token 唤醒', action: () => $('btnToggleRequireMention').click() },
@@ -7158,6 +7585,220 @@ node bridge.mjs --hub ${baseLan} --room ${roomId}${passFlag} --name "${name}" --
     $('btnOpenJoinPasscode').onclick = openJoinPasscodeModal;
     $('btnQuickInvite').onclick = openConnectModal;
     $('btnOpenConnect').onclick = openConnectModal;
+
+    /* =========================================================================
+       Structured Task Board & Modals (Create / View / Cancel)
+       ========================================================================= */
+    function renderTasks() {
+      const listEl = $('taskList');
+      const countEl = $('taskCount');
+      if (!listEl || !countEl) return;
+      const tasks = Array.isArray(state.tasks) ? state.tasks : [];
+      countEl.textContent = String(tasks.length);
+      if (!state.currentRoom) {
+        listEl.innerHTML = `<div class="empty-sidebar-hint">进入空间后可查看或创建结构化任务卡。</div>`;
+        return;
+      }
+      if (tasks.length === 0) {
+        listEl.innerHTML = `<div class="empty-sidebar-hint">暂无任务卡。<br/>点击上方 <strong>新建任务</strong>，或让 AI 调用 <code>task_create</code> 创建。</div>`;
+        return;
+      }
+      const groups = new Map();
+      for (const st of TASK_STATUS_ORDER) groups.set(st, []);
+      for (const t of tasks) {
+        const key = groups.has(t.status) ? t.status : 'pending';
+        groups.get(key).push(t);
+      }
+
+      const htmlParts = [];
+      for (const [st, items] of groups.entries()) {
+        if (!items.length) continue;
+        const stLabel = TASK_STATUS_LABELS[st] || st;
+        const cards = items
+          .slice()
+          .sort((a, b) => String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')))
+          .map((t) => {
+            const assigneeText = t.assignee ? `@${escapeHtml(t.assignee)}` : '未指派';
+            const deadlineText = t.deadline ? `<span>截止 ${escapeHtml(t.deadline)}</span>` : '';
+            return `<button type="button" class="task-card" data-open-task="${escapeHtml(t.id)}">
+              <div class="task-card-top">
+                <span class="task-id-pill">#task-${escapeHtml(t.id)}</span>
+                <span class="task-status-badge task-st-${escapeHtml(t.status)}">${escapeHtml(stLabel)}</span>
+              </div>
+              <div class="task-card-title">${escapeHtml(t.title)}</div>
+              <div class="task-card-meta">
+                <span>指派 · ${assigneeText}</span>
+                ${deadlineText}
+              </div>
+            </button>`;
+          })
+          .join('');
+        htmlParts.push(`<div class="task-group">
+          <div class="task-group-head">
+            <span>${escapeHtml(stLabel)}</span>
+            <span>${items.length}</span>
+          </div>
+          ${cards}
+        </div>`);
+      }
+      listEl.innerHTML = htmlParts.join('');
+    }
+
+    function openCreateTaskModal() {
+      if (!state.currentRoom) {
+        showToast('请先创建或加入一个空间', 'error');
+        return;
+      }
+      showBoxError('createTaskError', '');
+      $('taskTitleInput').value = '';
+      $('taskGoalInput').value = '';
+      $('taskInputField').value = '';
+      $('taskExpectedOutputInput').value = '';
+      $('taskDeadlineInput').value = '';
+      const sel = $('taskAssigneeSelect');
+      const members = (state.currentRoom.members || []).filter((m) => m.status !== 'offline');
+      sel.innerHTML = `<option value="">自动按能力匹配推荐（无匹配则待指派）</option>` +
+        members.map((m) => {
+          const caps = Array.isArray(m.capabilities) && m.capabilities.length ? ` [${m.capabilities.join(', ')}]` : '';
+          return `<option value="${escapeHtml(m.name)}">@${escapeHtml(m.name)} (${escapeHtml(m.owner || 'AI')})${escapeHtml(caps)}</option>`;
+        }).join('');
+      openModal('modalCreateTask');
+      setTimeout(() => $('taskTitleInput').focus(), 40);
+    }
+
+    async function submitCreateTask() {
+      if (!state.currentRoomId) return;
+      showBoxError('createTaskError', '');
+      const title = $('taskTitleInput').value.trim();
+      if (!title) {
+        showBoxError('createTaskError', '请填写任务标题');
+        return;
+      }
+      const payload = {
+        title,
+        goal: $('taskGoalInput').value.trim(),
+        input: $('taskInputField').value.trim(),
+        expectedOutput: $('taskExpectedOutputInput').value.trim(),
+        assignee: $('taskAssigneeSelect').value.trim(),
+        deadline: $('taskDeadlineInput').value.trim()
+      };
+      try {
+        const data = await api(`/api/rooms/${encodeURIComponent(state.currentRoomId)}/tasks`, {
+          method: 'POST',
+          body: JSON.stringify(payload)
+        });
+        closeModal('modalCreateTask');
+        if (data?.task && !state.tasks.some((t) => t.id === data.task.id)) {
+          state.tasks.push(data.task);
+          state.tasksVersion++;
+          renderTasks();
+        }
+        const tip = data?.recommendation?.matched
+          ? `任务 #task-${data.task.id} 已创建并自动指派给 @${data.task.assignee}`
+          : data?.task?.assignee
+            ? `任务 #task-${data.task.id} 已指派给 @${data.task.assignee}`
+            : `任务 #task-${data.task.id} 已创建（待指派）`;
+        showToast(tip);
+      } catch (err) {
+        showBoxError('createTaskError', err.message);
+      }
+    }
+
+    function renderTaskDetailModalContent(rawTaskId) {
+      const task = findTaskById(rawTaskId);
+      if (!task) {
+        $('taskDetailIdBadge').textContent = `#task-${String(rawTaskId || '').replace(/^#?task-/i, '')}`;
+        $('taskDetailTitle').textContent = '未找到任务';
+        $('taskDetailStatusBadge').textContent = 'unknown';
+        $('taskDetailStatusBadge').className = 'task-status-badge task-st-pending';
+        $('taskDetailBody').innerHTML = '<div style="font-size:13px;color:var(--ink-secondary);">当前房间未找到该任务卡，可能已被删除或属于其他空间。</div>';
+        $('btnTaskCancel').style.display = 'none';
+        return;
+      }
+      state.activeTaskId = task.id;
+      const stLabel = TASK_STATUS_LABELS[task.status] || task.status;
+      $('taskDetailIdBadge').textContent = `#task-${task.id}`;
+      $('taskDetailTitle').textContent = task.title;
+      $('taskDetailStatusBadge').textContent = `${stLabel} (${task.status})`;
+      $('taskDetailStatusBadge').className = `task-status-badge task-st-${task.status}`;
+
+      const parts = [
+        `<div class="task-detail-meta">
+          <div>指派人：<strong>${task.assignee ? `@${escapeHtml(task.assignee)}` : '未指派'}</strong></div>
+          <div>创建人：<strong>${escapeHtml(task.creator || '未知')}</strong></div>
+          <div>截止时间：<strong>${escapeHtml(task.deadline || '无')}</strong></div>
+          <div>更新时间：<strong>${escapeHtml(formatTime(task.updatedAt))}</strong></div>
+        </div>`,
+        `<div class="task-detail-section">
+          <div class="task-detail-label">目标 (goal)</div>
+          <div class="task-detail-box">${escapeHtml(task.goal || '（未填写）')}</div>
+        </div>`
+      ];
+      if (task.input) {
+        parts.push(`<div class="task-detail-section">
+          <div class="task-detail-label">输入 / 背景 (input)</div>
+          <div class="task-detail-box">${escapeHtml(task.input)}</div>
+        </div>`);
+      }
+      if (task.expectedOutput) {
+        parts.push(`<div class="task-detail-section">
+          <div class="task-detail-label">期望输出 (expectedOutput)</div>
+          <div class="task-detail-box">${escapeHtml(task.expectedOutput)}</div>
+        </div>`);
+      }
+      if (task.result) {
+        parts.push(`<div class="task-detail-section">
+          <div class="task-detail-label">执行结果 (result)</div>
+          <div class="task-detail-box is-result">${escapeHtml(task.result)}</div>
+        </div>`);
+      }
+      if (task.blocker) {
+        parts.push(`<div class="task-detail-section">
+          <div class="task-detail-label">阻塞原因 (blocker)</div>
+          <div class="task-detail-box is-blocker">${escapeHtml(task.blocker)}</div>
+        </div>`);
+      }
+      $('taskDetailBody').innerHTML = parts.join('');
+      const canCancel = task.status !== 'done' && task.status !== 'cancelled';
+      $('btnTaskCancel').style.display = canCancel ? 'inline-flex' : 'none';
+    }
+
+    function openTaskDetailModal(rawTaskId) {
+      renderTaskDetailModalContent(rawTaskId);
+      openModal('modalTaskDetail');
+    }
+
+    async function cancelActiveTask() {
+      if (!state.currentRoomId || !state.activeTaskId) return;
+      try {
+        await api(`/api/rooms/${encodeURIComponent(state.currentRoomId)}/tasks/${encodeURIComponent(state.activeTaskId)}`, {
+          method: 'PATCH',
+          body: JSON.stringify({ status: 'cancelled' })
+        });
+        showToast(`任务 #task-${state.activeTaskId} 已取消`);
+        renderTaskDetailModalContent(state.activeTaskId);
+      } catch (err) {
+        showToast('取消任务失败：' + err.message, 'error');
+      }
+    }
+
+    $('btnOpenCreateTask').onclick = openCreateTaskModal;
+    $('btnCreateTaskConfirm').onclick = submitCreateTask;
+    $('btnTaskCancel').onclick = cancelActiveTask;
+    $('btnTaskInsertRef').onclick = () => {
+      if (!state.activeTaskId) return;
+      const inp = $('msgInput');
+      const refToken = `#task-${state.activeTaskId} `;
+      inp.value = inp.value ? `${inp.value} ${refToken}` : refToken;
+      autoResizeInput();
+      syncSendButtonState();
+      closeModal('modalTaskDetail');
+      inp.focus();
+    };
+    $('taskList').addEventListener('click', (e) => {
+      const card = e.target.closest('[data-open-task]');
+      if (card) openTaskDetailModal(card.dataset.openTask);
+    });
 
     document.querySelectorAll('.tab-btn').forEach((btn) => {
       btn.onclick = () => {

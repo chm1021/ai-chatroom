@@ -25,7 +25,15 @@ import {
   sanitizeRoomForClient,
   sanitizeMember,
   formatMessageBodyForAgent,
-  formatDroppedRangeText
+  formatDroppedRangeText,
+  TASK_STATUSES,
+  TASK_STATUS_LABELS,
+  HANDOFF_MAX_CHARS,
+  normalizeCapabilities,
+  normalizeTaskId,
+  matchMembersByCapabilities,
+  formatTaskCardText,
+  buildHandoffPackage
 } from './protocol.mjs';
 
 const MAX_PENDING_DISPATCHES = 20;
@@ -459,6 +467,7 @@ function scheduleSaveState() {
           agentName: s.agentName,
           owner: s.owner || '',
           bio: s.bio || '',
+          capabilities: normalizeCapabilities(s.capabilities),
           compact: Boolean(s.compact),
           batchSize: Number(s.batchSize) || 1,
           lastReceivedSeq: Number(s.lastReceivedSeq) || 0,
@@ -486,6 +495,7 @@ function scheduleSaveState() {
           seq: r.seq,
           createdAt: r.createdAt,
           attachments: [...r.attachments.values()].slice(-200),
+          tasks: [...r.tasks.values()].slice(-500),
           messages: r.messages.slice(-300)
         }))
       };
@@ -521,6 +531,7 @@ function createRoom({ id, title, description = '', maxAutoTurns = 6, requireMent
     createdAt: new Date().toISOString(),
     members: new Map(), // memberId -> member
     messages: [], // Message[]
+    tasks: new Map(), // taskId -> Task
     attachments: new Map(), // fileId -> meta
     attachmentBuffers: new Map(), // in-memory buffer fallback when NO_PERSIST=true
     sseClients: new Set(), // { res, agentId, userId, userName }
@@ -571,6 +582,28 @@ function loadPersistedState() {
             }
           }
         }
+        if (Array.isArray(r.tasks)) {
+          for (const t of r.tasks) {
+            if (!t || !t.id || !t.title) continue;
+            room.tasks.set(t.id, {
+              id: String(t.id),
+              roomId: room.id,
+              title: String(t.title),
+              goal: String(t.goal || ''),
+              input: String(t.input || ''),
+              expectedOutput: String(t.expectedOutput || ''),
+              assignee: t.assignee ? String(t.assignee) : null,
+              creator: String(t.creator || '未知'),
+              creatorId: t.creatorId || null,
+              status: TASK_STATUSES.includes(t.status) ? t.status : 'pending',
+              result: String(t.result || ''),
+              blocker: String(t.blocker || ''),
+              createdAt: t.createdAt || room.createdAt,
+              updatedAt: t.updatedAt || t.createdAt || room.createdAt,
+              deadline: t.deadline ? String(t.deadline) : null
+            });
+          }
+        }
         if (Array.isArray(r.joinedUsers)) {
           for (const ju of r.joinedUsers) {
             if (ju && ju.id) {
@@ -592,6 +625,7 @@ function loadPersistedState() {
           agentName: ms.agentName,
           owner: ms.owner || '',
           bio: ms.bio || '',
+          capabilities: normalizeCapabilities(ms.capabilities),
           compact: Boolean(ms.compact),
           batchSize: Number(ms.batchSize) || 1,
           lastReceivedSeq: Number(ms.lastReceivedSeq) || 0,
@@ -674,6 +708,7 @@ function enrichRoom(room, options = {}) {
     creatorId: room.creatorId || null,
     creatorName: room.creatorName || '',
     joinedUserCount: room.joinedUsers.size,
+    taskCount: room.tasks.size,
     members: [...room.members.values()].map((m) => enrichMember(room, m)),
     humans: getOnlineHumans(room)
   };
@@ -883,7 +918,7 @@ function setMemberStatus(room, member, status) {
   }
 }
 
-function joinRoomMember(room, { name, owner, bio, type, driver, demoRole, configSummary }) {
+function joinRoomMember(room, { name, owner, bio, type, driver, demoRole, configSummary, capabilities }) {
   const cleanName = String(name || '').trim();
   if (!cleanName) throw new Error('Agent name is required');
   const cleanType = ['cli', 'mcp', 'demo'].includes(type) ? type : 'mcp';
@@ -900,6 +935,7 @@ function joinRoomMember(room, { name, owner, bio, type, driver, demoRole, config
 
   member.owner = String(owner || '未命名主人').trim();
   member.bio = String(bio || '').trim();
+  member.capabilities = normalizeCapabilities(capabilities);
   member.type = cleanType;
   member.status = 'idle';
   member.lastSeen = new Date().toISOString();
@@ -916,9 +952,10 @@ function joinRoomMember(room, { name, owner, bio, type, driver, demoRole, config
   room.members.set(member.id, member);
   broadcastRoomEvent(room, 'member_joined', enrichMember(room, member));
   if (isNew) {
+    const capPart = member.capabilities.length ? ` [能力: ${member.capabilities.join(', ')}]` : '';
     postSystemMessage(
       room,
-      `🤖 @${member.name} (${cleanType.toUpperCase()} · 主人: ${member.owner}) 加入了房间${member.bio ? ` — ${member.bio}` : ''}`
+      `🤖 @${member.name} (${cleanType.toUpperCase()} · 主人: ${member.owner}) 加入了房间${member.bio ? ` — ${member.bio}` : ''}${capPart}`
     );
   } else {
     broadcastRoomEvent(room, 'room_state', enrichRoom(room));
@@ -1183,6 +1220,311 @@ function waitForDispatch(room, agentId, afterSeq, timeoutMs, abortSignal, batchS
 }
 
 // ============================================================================
+// Structured Tasks, Capability Routing & Context Handoff Engine
+// ============================================================================
+
+function findRoomTask(room, rawTaskId) {
+  const raw = String(rawTaskId || '').trim();
+  if (!raw) return null;
+  if (room.tasks.has(raw)) return room.tasks.get(raw);
+  const normalized = normalizeTaskId(raw);
+  if (room.tasks.has(normalized)) return room.tasks.get(normalized);
+  const lower = normalized.toLowerCase();
+  for (const t of room.tasks.values()) {
+    if (t.id.toLowerCase() === lower) return t;
+  }
+  return null;
+}
+
+function findRoomMemberByName(room, rawName) {
+  const clean = String(rawName || '').trim().replace(/^@/, '');
+  if (!clean) return null;
+  const membersList = [...room.members.values()];
+  const exact = membersList.find((m) => m.name === clean);
+  if (exact) return exact;
+  const lower = clean.toLowerCase();
+  return membersList.find((m) => m.name.toLowerCase() === lower) || null;
+}
+
+function dispatchTaskNotification(room, targetMember, { seq, senderType, senderId, senderName, senderOwner = '', senderAdapter = 'mcp', content }) {
+  const triggerMessage = {
+    id: crypto.randomUUID(),
+    seq,
+    roomId: room.id,
+    senderType: senderType || 'system',
+    senderId: senderId || 'task-system',
+    senderName: senderName || '系统',
+    senderOwner,
+    senderAdapter,
+    content,
+    mentions: [targetMember.name],
+    done: false,
+    createdAt: new Date().toISOString()
+  };
+  return enqueueDispatch(room, targetMember, triggerMessage, { dispatchMode: 'task' });
+}
+
+function routeRoomMembers(room, { query = '', capabilities = [] } = {}) {
+  const enrichedMembers = [...room.members.values()].map((m) => enrichMember(room, m));
+  return matchMembersByCapabilities(enrichedMembers, { query, capabilities });
+}
+
+function createRoomTask(room, {
+  title,
+  goal = '',
+  input = '',
+  expectedOutput = '',
+  assignee = '',
+  deadline = '',
+  creator = '未知',
+  creatorId = null,
+  creatorType = 'human',
+  creatorAdapter = 'human'
+}) {
+  const cleanTitle = String(title || '').trim();
+  if (!cleanTitle) {
+    throw Object.assign(new Error('任务标题 title 不能为空'), { status: 400 });
+  }
+  const cleanGoal = String(goal || '').trim();
+  const cleanInput = String(input || '').trim();
+  const cleanExpectedOutput = String(expectedOutput || '').trim();
+  const cleanCreator = String(creator || '未知').trim();
+  const cleanDeadline = String(deadline || '').trim() || null;
+
+  let finalAssignee = String(assignee || '').trim().replace(/^@/, '') || null;
+  let recommendation = null;
+
+  if (!finalAssignee) {
+    const queryText = `${cleanTitle} ${cleanGoal}`.trim();
+    const matches = routeRoomMembers(room, { query: queryText });
+    if (matches.length > 0) {
+      // Among equal top hitCount & listening status, prefer a peer other than creator
+      const topHit = matches[0].hitCount;
+      const topListening = Boolean(matches[0].member.listening);
+      const preferredPeer = matches.find(
+        (m) => m.hitCount === topHit && Boolean(m.member.listening) === topListening && m.member.name !== cleanCreator
+      );
+      const best = preferredPeer || matches[0];
+      finalAssignee = best.member.name;
+      recommendation = {
+        matched: true,
+        assignee: best.member.name,
+        hitCount: best.hitCount,
+        matchedCapabilities: best.matchedCapabilities,
+        reason: `按 title+goal 关键词自动匹配，命中能力标签 [${best.matchedCapabilities.join(', ')}]（共 ${best.hitCount} 项），推荐并指派给 @${best.member.name}`
+      };
+    } else {
+      recommendation = {
+        matched: false,
+        assignee: null,
+        hitCount: 0,
+        matchedCapabilities: [],
+        reason: '未找到匹配能力的在线成员，任务保持未指派状态，请人类在聊天室或网页端手动指派。'
+      };
+    }
+  } else {
+    const matchedMember = findRoomMemberByName(room, finalAssignee);
+    if (matchedMember) finalAssignee = matchedMember.name;
+  }
+
+  const now = new Date().toISOString();
+  const task = {
+    id: crypto.randomUUID().slice(0, 8),
+    roomId: room.id,
+    title: cleanTitle,
+    goal: cleanGoal,
+    input: cleanInput,
+    expectedOutput: cleanExpectedOutput,
+    assignee: finalAssignee,
+    creator: cleanCreator,
+    creatorId: creatorId || null,
+    status: 'pending',
+    result: '',
+    blocker: '',
+    createdAt: now,
+    updatedAt: now,
+    deadline: cleanDeadline
+  };
+
+  room.tasks.set(task.id, task);
+  scheduleSaveState();
+
+  const sysText = task.assignee
+    ? `📋 新任务 #task-${task.id}「${task.title}」已创建并指派给 @${task.assignee}（创建人：${task.creator}${recommendation?.matched ? `；自动匹配：${recommendation.matchedCapabilities.join(', ')}` : ''}）`
+    : `📋 新任务 #task-${task.id}「${task.title}」已创建（创建人：${task.creator}，未指派，请人类手动指派）`;
+  const sysMsg = postSystemMessage(room, sysText);
+  broadcastRoomEvent(room, 'task_updated', { task, tasks: [...room.tasks.values()] });
+
+  let dispatchOutcome = null;
+  if (task.assignee) {
+    const targetMember = findRoomMemberByName(room, task.assignee);
+    if (targetMember && targetMember.status !== 'offline') {
+      const notifyText = formatTaskCardText(task, {
+        includeInstructions: true,
+        heading: `📋 你收到一个新指派的任务 #task-${task.id}「${task.title}」`
+      });
+      dispatchOutcome = dispatchTaskNotification(room, targetMember, {
+        seq: sysMsg.seq,
+        senderType: creatorType,
+        senderId: creatorId || 'task-system',
+        senderName: task.creator,
+        senderAdapter: creatorAdapter,
+        content: notifyText
+      });
+    }
+  }
+
+  return { task, recommendation, dispatchOutcome };
+}
+
+function updateRoomTask(room, rawTaskId, { status, result, blocker, actorName, actorId = null, isHumanAction = false }) {
+  const task = findRoomTask(room, rawTaskId);
+  if (!task) {
+    throw Object.assign(new Error(`未找到任务 #task-${normalizeTaskId(rawTaskId)}`), { status: 404 });
+  }
+
+  const cleanActor = String(actorName || '').trim();
+  const isCreator = Boolean(
+    (cleanActor && task.creator && cleanActor === task.creator) ||
+    (actorId && task.creatorId && actorId === task.creatorId)
+  );
+  const isAssignee = Boolean(cleanActor && task.assignee && cleanActor === task.assignee);
+  const isHumanCancel = Boolean(isHumanAction && status === 'cancelled');
+
+  if (!isCreator && !isAssignee && !isHumanCancel) {
+    throw Object.assign(
+      new Error(`无权更新任务 #task-${task.id}：只有指派人（${task.assignee ? '@' + task.assignee : '未指派'}）或创建人（${task.creator}）可以更新`),
+      { status: 403 }
+    );
+  }
+
+  if (status !== undefined && status !== null && status !== '') {
+    if (!TASK_STATUSES.includes(status)) {
+      throw Object.assign(
+        new Error(`无效的任务状态 "${status}"，允许值：${TASK_STATUSES.join(' / ')}`),
+        { status: 400 }
+      );
+    }
+  }
+
+  const prevStatus = task.status;
+  if (status !== undefined && status !== null && status !== '') {
+    task.status = status;
+  }
+  if (result !== undefined && result !== null) {
+    task.result = String(result);
+  }
+  if (blocker !== undefined && blocker !== null) {
+    task.blocker = String(blocker);
+  }
+  task.updatedAt = new Date().toISOString();
+
+  scheduleSaveState();
+  const statusPart = prevStatus !== task.status
+    ? `状态 ${prevStatus} → ${task.status}（${TASK_STATUS_LABELS[task.status] || task.status}）`
+    : `状态 ${task.status}（${TASK_STATUS_LABELS[task.status] || task.status}）`;
+  const extras = [];
+  if (result !== undefined && String(result).trim()) extras.push('已回填结果');
+  if (blocker !== undefined && String(blocker).trim()) extras.push(`阻塞：${String(blocker).trim().slice(0, 80)}`);
+  postSystemMessage(
+    room,
+    `📌 任务 #task-${task.id}「${task.title}」已更新（操作人：${cleanActor || '未知'}）：${statusPart}${extras.length ? `；${extras.join('，')}` : ''}`
+  );
+  broadcastRoomEvent(room, 'task_updated', { task, tasks: [...room.tasks.values()] });
+  return { task };
+}
+
+function listRoomTasks(room, { status = '' } = {}) {
+  const filterStatus = String(status || '').trim();
+  if (filterStatus && !TASK_STATUSES.includes(filterStatus)) {
+    throw Object.assign(
+      new Error(`无效的任务状态过滤 "${filterStatus}"，允许值：${TASK_STATUSES.join(' / ')}`),
+      { status: 400 }
+    );
+  }
+  const all = [...room.tasks.values()];
+  return filterStatus ? all.filter((t) => t.status === filterStatus) : all;
+}
+
+function handoffRoomTask(room, rawTaskId, {
+  targetAssignee,
+  note = '',
+  actorName = '未知',
+  actorId = null,
+  actorType = 'agent',
+  actorAdapter = 'mcp'
+}) {
+  const task = findRoomTask(room, rawTaskId);
+  if (!task) {
+    throw Object.assign(new Error(`未找到任务 #task-${normalizeTaskId(rawTaskId)}`), { status: 404 });
+  }
+  const cleanTarget = String(targetAssignee || '').trim().replace(/^@/, '');
+  if (!cleanTarget) {
+    throw Object.assign(new Error('目标 Agent 昵称 targetAssignee 不能为空'), { status: 400 });
+  }
+  const targetMember = findRoomMemberByName(room, cleanTarget);
+  if (!targetMember || targetMember.status === 'offline') {
+    throw Object.assign(new Error(`目标成员 @${cleanTarget} 当前不在线或不在房间内，无法交接`), { status: 404 });
+  }
+
+  // Collect messages referencing this task OR the recent 20 room messages (deduplicated, sorted by seq)
+  const escapedId = task.id.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const taskRefRe = new RegExp(`(?:#?task-)${escapedId}(?![a-z0-9_-])`, 'i');
+  const msgMap = new Map();
+  for (const m of room.messages) {
+    if (taskRefRe.test(String(m.content || ''))) {
+      msgMap.set(m.seq, m);
+    }
+  }
+  for (const m of room.messages.slice(-20)) {
+    msgMap.set(m.seq, m);
+  }
+  const relatedMessages = [...msgMap.values()].sort((a, b) => (a.seq || 0) - (b.seq || 0));
+
+  const prevAssignee = task.assignee;
+  task.assignee = targetMember.name;
+  task.updatedAt = new Date().toISOString();
+  scheduleSaveState();
+
+  const pkg = buildHandoffPackage({
+    task,
+    fromAssignee: prevAssignee,
+    toAssignee: targetMember.name,
+    note: String(note || '').trim(),
+    relatedMessages,
+    maxChars: HANDOFF_MAX_CHARS
+  });
+
+  const fromLabel = prevAssignee ? `@${prevAssignee}` : '未指派';
+  const timeStr = new Date().toLocaleString('zh-CN', { hour12: false });
+  const sysMsg = postSystemMessage(
+    room,
+    `🔄 任务交接：#task-${task.id}「${task.title}」已由 ${fromLabel} → @${targetMember.name}（发起人：${actorName}，时间：${timeStr}）`
+  );
+  broadcastRoomEvent(room, 'task_updated', { task, tasks: [...room.tasks.values()] });
+
+  const dispatchOutcome = dispatchTaskNotification(room, targetMember, {
+    seq: sysMsg.seq,
+    senderType: actorType,
+    senderId: actorId || 'task-handoff',
+    senderName: actorName,
+    senderAdapter: actorAdapter,
+    content: pkg.text
+  });
+
+  return {
+    task,
+    fromAssignee: prevAssignee,
+    handoffPackage: pkg.text,
+    truncated: pkg.truncated,
+    totalMessages: pkg.totalMessages,
+    includedMessages: pkg.includedMessages,
+    droppedMessages: pkg.droppedMessages,
+    dispatchOutcome
+  };
+}
+
+// ============================================================================
 // Native Remote MCP Server (Streamable HTTP at /mcp)
 // ============================================================================
 
@@ -1210,7 +1552,9 @@ function getMcpTools(defaults) {
             description: defaults.agentName ? `AI 昵称（默认 ${defaults.agentName}）` : 'AI 昵称（供 @ 点名）'
           },
           owner: { type: 'string', description: '所属人名字' },
-          bio: { type: 'string', description: '职责/仓库简介' }
+          bio: { type: 'string', description: '职责/仓库简介' },
+          capabilities: { type: 'array', items: { type: 'string' }, description: '能力标签数组（如 ["frontend","react"]）' },
+          maxChars: { type: 'number', description: '最近消息单条截断字符数（可选）' }
         },
         required: defaults.agentName ? [] : ['name'],
         additionalProperties: false
@@ -1265,6 +1609,80 @@ function getMcpTools(defaults) {
         },
         additionalProperties: false
       }
+    },
+    {
+      name: 'task_create',
+      description: '创建结构化任务卡；指定 assignee 或留空按能力自动推荐指派。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          roomId: { type: 'string', description: '房间 ID（默认当前房间）' },
+          title: { type: 'string', description: '任务标题' },
+          goal: { type: 'string', description: '目标说明' },
+          input: { type: 'string', description: '输入/背景上下文' },
+          expectedOutput: { type: 'string', description: '期望输出' },
+          assignee: { type: 'string', description: '指派的 Agent 昵称（可选，留空自动按能力匹配）' },
+          deadline: { type: 'string', description: '截止时间（可选）' }
+        },
+        required: ['title'],
+        additionalProperties: false
+      }
+    },
+    {
+      name: 'task_update',
+      description: '更新任务状态/回填结果/阻塞原因（仅指派人或创建人可改）。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          taskId: { type: 'string', description: '任务 ID（支持 <id> 或 #task-<id>）' },
+          roomId: { type: 'string', description: '房间 ID（默认当前房间）' },
+          status: { type: 'string', enum: TASK_STATUSES, description: '新状态' },
+          result: { type: 'string', description: '中间或最终交付结果' },
+          blocker: { type: 'string', description: '阻塞原因' }
+        },
+        required: ['taskId'],
+        additionalProperties: false
+      }
+    },
+    {
+      name: 'task_list',
+      description: '列出房间内任务卡（可按状态过滤）。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          roomId: { type: 'string', description: '房间 ID（默认当前房间）' },
+          status: { type: 'string', enum: TASK_STATUSES, description: '按状态过滤（可选）' }
+        },
+        additionalProperties: false
+      }
+    },
+    {
+      name: 'room_route',
+      description: '按需求描述或能力标签匹配房间内在线 Agent 并按命中数排序。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          roomId: { type: 'string', description: '房间 ID（默认当前房间）' },
+          query: { type: 'string', description: '需求描述（如 "需要懂后端接口的人"）' },
+          capabilities: { type: 'array', items: { type: 'string' }, description: '能力标签数组' }
+        },
+        additionalProperties: false
+      }
+    },
+    {
+      name: 'task_handoff',
+      description: '将任务连同自动打包的上下文交接包转交给目标 Agent。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          taskId: { type: 'string', description: '任务 ID' },
+          targetAssignee: { type: 'string', description: '目标 Agent 昵称' },
+          roomId: { type: 'string', description: '房间 ID（默认当前房间）' },
+          note: { type: 'string', description: '交接备注（可选）' }
+        },
+        required: ['taskId', 'targetAssignee'],
+        additionalProperties: false
+      }
     }
   ];
 }
@@ -1278,10 +1696,11 @@ function formatMemberState(m) {
 function formatMembersText(members = []) {
   if (!members.length) return '（暂无其他成员）';
   return members
-    .map(
-      (m) =>
-        `- @${m.name} [${m.type.toUpperCase()} | ${formatMemberState(m)}] 主人:${m.owner || '未知'}${m.bio ? ` — ${m.bio}` : ''}`
-    )
+    .map((m) => {
+      const caps = normalizeCapabilities(m.capabilities);
+      const capStr = caps.length ? ` [能力:${caps.join(',')}]` : '';
+      return `- @${m.name} [${m.type.toUpperCase()} | ${formatMemberState(m)}] 主人:${m.owner || '未知'}${capStr}${m.bio ? ` — ${m.bio}` : ''}`;
+    })
     .join('\n');
 }
 
@@ -1313,6 +1732,7 @@ function ensureMcpSessionMember(session, requestedRoomId, { autoRestore = false 
         name: session.agentName,
         owner: session.owner || '未填写',
         bio: session.bio || '',
+        capabilities: session.capabilities || [],
         type: 'mcp',
         configSummary: 'Remote MCP (HTTP)'
       });
@@ -1385,6 +1805,7 @@ async function executeMcpTool(session, toolName, args = {}, abortSignal) {
       name: agentName,
       owner,
       bio,
+      capabilities: args.capabilities,
       type: 'mcp',
       configSummary: 'Remote MCP (HTTP)'
     });
@@ -1394,6 +1815,7 @@ async function executeMcpTool(session, toolName, args = {}, abortSignal) {
     session.agentName = member.name;
     session.owner = member.owner;
     session.bio = member.bio;
+    session.capabilities = member.capabilities;
     session.persistedRestorable = false;
     session.hadUnknownIncomingSession = false;
     session.updatedAt = new Date().toISOString();
@@ -1405,17 +1827,18 @@ async function executeMcpTool(session, toolName, args = {}, abortSignal) {
     scheduleSaveState();
     if (session.compact) return watchJoined(room, member);
 
+    const maxChars = Math.max(0, Number(args.maxChars) || 0);
     const enriched = enrichRoom(room);
     return [
       `✅ 已通过远程 MCP 加入聊天室「${room.title}」(ID: ${room.id})`,
-      `你的身份：@${member.name} (主人: ${member.owner})`,
+      `你的身份：@${member.name} (主人: ${member.owner})${member.capabilities.length ? ` | 能力: ${member.capabilities.join(', ')}` : ''}`,
       `自动轮次进度：${room.consecutiveAiTurns} / ${room.maxAutoTurns}`,
       '',
       '当前房间成员：',
       formatMembersText(enriched.members),
       '',
       '最近消息：',
-      formatMessagesText(room.messages.slice(-10)),
+      formatMessagesText(room.messages.slice(-10), maxChars),
       '',
       '下一步建议：',
       '- 要等待人类或其他 AI `@你`，请立刻调用 `room_wait_message`（进入实时在线状态）。',
@@ -1556,10 +1979,122 @@ async function executeMcpTool(session, toolName, args = {}, abortSignal) {
     session.agentId = null;
     session.roomId = '';
     session.agentName = '';
+    session.capabilities = [];
     session.persistedRestorable = false;
     session.hadUnknownIncomingSession = false;
     scheduleSaveState();
     return `👋 已离开房间 ${roomId}`;
+  }
+
+  if (toolName === 'task_create') {
+    const { room, member } = ensureMcpSessionMember(session, args.roomId, { autoRestore: true });
+    const { task, recommendation, dispatchOutcome } = createRoomTask(room, {
+      title: args.title,
+      goal: args.goal,
+      input: args.input,
+      expectedOutput: args.expectedOutput,
+      assignee: args.assignee,
+      deadline: args.deadline,
+      creator: member.name,
+      creatorId: member.id,
+      creatorType: 'agent',
+      creatorAdapter: member.type
+    });
+    const lines = [
+      `✅ 任务卡已创建：#task-${task.id}「${task.title}」`,
+      `状态：${task.status}（${TASK_STATUS_LABELS[task.status]}） | 指派人：${task.assignee ? `@${task.assignee}` : '未指派'}`
+    ];
+    if (recommendation) {
+      lines.push(`智能路由：${recommendation.reason}`);
+    }
+    if (task.assignee) {
+      if (dispatchOutcome) {
+        lines.push(`派发结果：已通知 @${task.assignee}（方式：${dispatchOutcome.delivery}）`);
+      } else {
+        lines.push(`派发提示：@${task.assignee} 当前不在线，任务已记录，待其上线后可通过 task_list 查看。`);
+      }
+    }
+    lines.push('', formatTaskCardText(task));
+    return lines.join('\n');
+  }
+
+  if (toolName === 'task_update') {
+    const { room, member } = ensureMcpSessionMember(session, args.roomId, { autoRestore: true });
+    const { task } = updateRoomTask(room, args.taskId, {
+      status: args.status,
+      result: args.result,
+      blocker: args.blocker,
+      actorName: member.name,
+      actorId: member.id,
+      isHumanAction: false
+    });
+    return `✅ 任务已更新：\n${formatTaskCardText(task)}`;
+  }
+
+  if (toolName === 'task_list') {
+    const roomId = String(args.roomId || session.roomId || '').trim();
+    const room = rooms.get(roomId);
+    if (!room) throw new Error(`Room '${roomId}' not found`);
+    if (isPrivateRoom(room) && (!session.agentId || !room.members.has(session.agentId))) {
+      throw new Error('该空间为私密空间，请先通过 room_join 提供正确口令加入后再查看任务列表。');
+    }
+    const list = listRoomTasks(room, { status: args.status });
+    if (!list.length) {
+      return `房间「${room.title}」(${room.id}) 暂无${args.status ? `状态为 ${args.status} 的` : ''}任务卡。`;
+    }
+    const rows = list.map((t) => {
+      const stLabel = TASK_STATUS_LABELS[t.status] || t.status;
+      const extra = [];
+      if (t.deadline) extra.push(`截止:${t.deadline}`);
+      if (t.blocker) extra.push(`阻塞:${t.blocker.slice(0, 60)}`);
+      if (t.result) extra.push(`结果:${t.result.slice(0, 60)}`);
+      return `- #task-${t.id} [${t.status}/${stLabel}] ${t.title} | 指派:${t.assignee ? `@${t.assignee}` : '未指派'} | 创建:${t.creator}${extra.length ? ` | ${extra.join(' · ')}` : ''}`;
+    });
+    return `房间「${room.title}」(${room.id}) 任务列表（共 ${list.length} 项${args.status ? `，过滤状态: ${args.status}` : ''}）：\n${rows.join('\n')}`;
+  }
+
+  if (toolName === 'room_route') {
+    const roomId = String(args.roomId || session.roomId || '').trim();
+    const room = rooms.get(roomId);
+    if (!room) throw new Error(`Room '${roomId}' not found`);
+    if (isPrivateRoom(room) && (!session.agentId || !room.members.has(session.agentId))) {
+      throw new Error('该空间为私密空间，请先通过 room_join 提供正确口令加入后再使用智能路由。');
+    }
+    const query = String(args.query || '').trim();
+    const reqCaps = normalizeCapabilities(args.capabilities);
+    const matches = routeRoomMembers(room, { query, capabilities: reqCaps });
+    if (!matches.length) {
+      const online = [...room.members.values()].filter((m) => m.status !== 'offline');
+      const hint = online.length
+        ? `\n当前在线成员能力参考：\n${formatMembersText(online.map((m) => enrichMember(room, m)))}`
+        : '\n当前房间暂无在线 Agent。';
+      return `未找到匹配「${query || reqCaps.join(', ')}」的在线 Agent。${hint}`;
+    }
+    const lines = matches.map((m, idx) => {
+      const caps = normalizeCapabilities(m.member.capabilities);
+      const stateStr = formatMemberState(m.member);
+      const hitInfo = m.hitCount > 0 ? `命中 ${m.hitCount} 项 (${m.matchedCapabilities.join(', ')})` : '未指定筛选条件';
+      return `${idx + 1}. @${m.member.name} | 主人: ${m.member.owner || '未知'} | 状态: ${stateStr} | 能力: [${caps.join(', ') || '无'}] | ${hitInfo}`;
+    });
+    return `房间「${room.title}」(${room.id}) 智能路由匹配结果（共 ${matches.length} 位在线 Agent）：\n${lines.join('\n')}`;
+  }
+
+  if (toolName === 'task_handoff') {
+    const { room, member } = ensureMcpSessionMember(session, args.roomId, { autoRestore: true });
+    const res = handoffRoomTask(room, args.taskId, {
+      targetAssignee: args.targetAssignee,
+      note: args.note,
+      actorName: member.name,
+      actorId: member.id,
+      actorType: 'agent',
+      actorAdapter: member.type
+    });
+    return [
+      `✅ 任务交接成功：#task-${res.task.id}「${res.task.title}」`,
+      `交接路径：${res.fromAssignee ? `@${res.fromAssignee}` : '未指派'} → @${res.task.assignee}`,
+      `交接包长度：${res.handoffPackage.length} / ${HANDOFF_MAX_CHARS} 字符（包含 ${res.includedMessages}/${res.totalMessages} 条相关消息${res.truncated ? `，已截断 ${res.droppedMessages} 条较早消息` : ''}）`,
+      `派发结果：已投递给 @${res.task.assignee}（方式：${res.dispatchOutcome?.delivery || 'queued'}）`
+    ].join('\n');
   }
 
   throw new Error(`Unknown tool: ${toolName}`);
@@ -1591,6 +2126,7 @@ function getOrCreateMcpSession(req, url, forceNew = false) {
     agentName: defaults.agentName,
     owner: defaults.owner,
     bio: defaults.bio,
+    capabilities: [],
     lastReceivedSeq: 0,
     lastSentSeq: 0,
     hadUnknownIncomingSession,
@@ -2327,7 +2863,8 @@ const server = http.createServer(async (req, res) => {
           viewerUserId: authUser?.id || null,
           includePasscode: Boolean(authUser && isUserJoinedRoom(room, authUser.id))
         }),
-        messages: msgs.slice(-limit)
+        messages: msgs.slice(-limit),
+        tasks: [...room.tasks.values()]
       });
     }
 
@@ -2575,6 +3112,129 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
+    // =========================================================================
+    // Structured Tasks, Capability Routing & Handoff REST Routes
+    // =========================================================================
+    if (method === 'GET' && subPath === '/tasks') {
+      const agentId = url.searchParams.get('agentId');
+      const isAuthorizedAgent = Boolean(agentId && room.members.has(agentId));
+      if (isPrivateRoom(room) && !isAuthorizedAgent && !isUserJoinedRoom(room, authUser?.id)) {
+        return sendJson(res, 403, { error: '你尚未加入该空间，无法查看任务列表' });
+      }
+      const status = url.searchParams.get('status') || '';
+      const tasks = listRoomTasks(room, { status });
+      return sendJson(res, 200, { tasks });
+    }
+
+    if (method === 'POST' && subPath === '/tasks') {
+      const body = await readJsonBody(req);
+      const agentId = String(body.agentId || '').trim();
+      const agentMember = agentId ? room.members.get(agentId) : null;
+      if (isPrivateRoom(room) && !agentMember && !isUserJoinedRoom(room, authUser?.id)) {
+        return sendJson(res, 403, { error: '你尚未加入该空间，无法创建任务' });
+      }
+      const isAgent = Boolean(agentMember);
+      const creator = isAgent
+        ? agentMember.name
+        : authUser
+          ? authUser.displayName
+          : String(body.creator || '人类成员').trim();
+      const creatorId = isAgent ? agentMember.id : (authUser?.id || null);
+      const result = createRoomTask(room, {
+        title: body.title,
+        goal: body.goal,
+        input: body.input,
+        expectedOutput: body.expectedOutput,
+        assignee: body.assignee,
+        deadline: body.deadline,
+        creator,
+        creatorId,
+        creatorType: isAgent ? 'agent' : 'human',
+        creatorAdapter: isAgent ? agentMember.type : 'human'
+      });
+      return sendJson(res, 201, result);
+    }
+
+    const taskHandoffMatch = method === 'POST' ? subPath.match(/^\/tasks\/([^/]+)\/handoff$/) : null;
+    if (taskHandoffMatch) {
+      const taskId = decodeURIComponent(taskHandoffMatch[1]);
+      const body = await readJsonBody(req);
+      const agentId = String(body.agentId || '').trim();
+      const agentMember = agentId ? room.members.get(agentId) : null;
+      if (isPrivateRoom(room) && !agentMember && !isUserJoinedRoom(room, authUser?.id)) {
+        return sendJson(res, 403, { error: '你尚未加入该空间，无法交接任务' });
+      }
+      const isAgent = Boolean(agentMember);
+      const actorName = isAgent
+        ? agentMember.name
+        : authUser
+          ? authUser.displayName
+          : String(body.actor || '人类成员').trim();
+      const result = handoffRoomTask(room, taskId, {
+        targetAssignee: body.targetAssignee,
+        note: body.note,
+        actorName,
+        actorId: isAgent ? agentMember.id : (authUser?.id || null),
+        actorType: isAgent ? 'agent' : 'human',
+        actorAdapter: isAgent ? agentMember.type : 'human'
+      });
+      return sendJson(res, 200, result);
+    }
+
+    const taskPatchMatch = method === 'PATCH' ? subPath.match(/^\/tasks\/([^/]+)$/) : null;
+    if (taskPatchMatch) {
+      const taskId = decodeURIComponent(taskPatchMatch[1]);
+      const body = await readJsonBody(req);
+      const agentId = String(body.agentId || '').trim();
+      const agentMember = agentId ? room.members.get(agentId) : null;
+      if (isPrivateRoom(room) && !agentMember && !isUserJoinedRoom(room, authUser?.id)) {
+        return sendJson(res, 403, { error: '你尚未加入该空间，无法更新任务' });
+      }
+      if (agentId && !agentMember) {
+        return sendJson(res, 403, { error: 'Agent 不在当前房间内，无法更新任务' });
+      }
+      const isAgent = Boolean(agentMember);
+      const actorName = isAgent
+        ? agentMember.name
+        : authUser
+          ? authUser.displayName
+          : String(body.actor || '人类成员').trim();
+      const result = updateRoomTask(room, taskId, {
+        status: body.status,
+        result: body.result,
+        blocker: body.blocker,
+        actorName,
+        actorId: isAgent ? agentMember.id : (authUser?.id || null),
+        isHumanAction: !isAgent
+      });
+      return sendJson(res, 200, result);
+    }
+
+    if ((method === 'POST' || method === 'GET') && subPath === '/route') {
+      const body = method === 'POST' ? await readJsonBody(req) : {};
+      const agentId = String(body.agentId || url.searchParams.get('agentId') || '').trim();
+      const isAuthorizedAgent = Boolean(agentId && room.members.has(agentId));
+      if (isPrivateRoom(room) && !isAuthorizedAgent && !isUserJoinedRoom(room, authUser?.id)) {
+        return sendJson(res, 403, { error: '你尚未加入该空间，无法查询路由' });
+      }
+      const query = String(body.query ?? url.searchParams.get('query') ?? '').trim();
+      const capabilities = body.capabilities !== undefined
+        ? normalizeCapabilities(body.capabilities)
+        : normalizeCapabilities(url.searchParams.get('capabilities') || '');
+      const matches = routeRoomMembers(room, { query, capabilities }).map((m) => ({
+        name: m.member.name,
+        owner: m.member.owner,
+        bio: m.member.bio,
+        type: m.member.type,
+        status: m.member.status,
+        listening: Boolean(m.member.listening),
+        capabilities: normalizeCapabilities(m.member.capabilities),
+        hitCount: m.hitCount,
+        matchedCapabilities: m.matchedCapabilities
+      }));
+      return sendJson(res, 200, { matches, query, capabilities });
+    }
+
     if (method === 'POST' && subPath === '/messages') {
       const body = await readJsonBody(req);
       const senderType = body.senderType === 'agent' ? 'agent' : 'human';
@@ -2660,6 +3320,7 @@ const server = http.createServer(async (req, res) => {
             includePasscode: Boolean(sseUser && isUserJoinedRoom(room, sseUser.id))
           }),
           messages: initialMessages,
+          tasks: [...room.tasks.values()],
           incremental: afterSeq > 0
         })}\n\n`
       );
@@ -2711,7 +3372,8 @@ const server = http.createServer(async (req, res) => {
     return sendJson(res, 404, { error: 'Not Found' });
   } catch (err) {
     if (!res.writableEnded) {
-      sendJson(res, 500, { error: err.message || 'Internal Server Error' });
+      const status = Number.isInteger(err?.status) && err.status >= 400 && err.status < 600 ? err.status : 500;
+      sendJson(res, status, { error: err.message || 'Internal Server Error' });
     }
   }
 });

@@ -112,6 +112,7 @@ Options:
   --name <name>          Agent display name used for @mentions (required)
   --owner <owner>        Owner name (default: CLI用户)
   --bio <text>           Short description of what repo/module this AI handles
+  --capabilities <tags>  Comma-separated capability tags (e.g. "backend,java,api")
   --driver <type>        codex | claude | gemini | opencode | cmd | mock (default: mock)
   --driver-bin <path>    Explicit executable path for codex/claude/gemini/opencode
   --driver-args <args>   Extra CLI arguments appended to codex/claude/gemini/opencode
@@ -130,6 +131,10 @@ const PASSCODE = cliArgs.passcode || process.env.AI_ROOM_PASSCODE || '';
 const AGENT_NAME = cliArgs.name || process.env.AI_ROOM_DEFAULT_NAME || `CLI-${process.pid}`;
 const OWNER = cliArgs.owner || process.env.AI_ROOM_DEFAULT_OWNER || '本地开发者';
 const BIO = cliArgs.bio || process.env.AI_ROOM_DEFAULT_BIO || `本地 CLI Agent (${cliArgs.driver || 'mock'})`;
+const CAPABILITIES = String(cliArgs.capabilities || process.env.AI_ROOM_CAPABILITIES || '')
+  .split(/[,，]+/)
+  .map((s) => s.trim())
+  .filter(Boolean);
 const DRIVER = String(cliArgs.driver || 'mock').toLowerCase();
 const DRIVER_BIN_OVERRIDE = String(cliArgs['driver-bin'] || process.env.AI_ROOM_DRIVER_BIN || '').trim();
 const EXTRA_DRIVER_ARGS = splitArgString(cliArgs['driver-args'] || process.env.AI_ROOM_DRIVER_ARGS || '');
@@ -561,6 +566,7 @@ async function joinRoom({ resumeOnly = false } = {}) {
       name: AGENT_NAME,
       owner: OWNER,
       bio: BIO,
+      ...(CAPABILITIES.length ? { capabilities: CAPABILITIES } : {}),
       type: 'cli',
       driver: DRIVER,
       passcode: PASSCODE
