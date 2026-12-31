@@ -1030,6 +1030,7 @@
       flex-shrink: 0;
     }
     .vlist-item {
+      display: flow-root;
       width: 100%;
       padding-bottom: 16px;
       box-sizing: border-box;
@@ -3560,7 +3561,12 @@
       box-shadow: none; border: 0; border-radius: 14px;
       transform: none;
     }
-    .msg-card.agent { padding: 4px 2px; }
+    .app .msg-card.agent {
+      padding: 12px 16px 13px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      box-shadow: var(--shadow-xs);
+    }
     .msg-card.agent::before, .msg-card.other-human::before { display: none; }
     .msg-card.self { background: var(--bubble); border-top-right-radius: 5px; }
     .msg-card.other-human { background: var(--rail); }
@@ -4744,6 +4750,9 @@
         startIdx: -1,
         endIdx: -1,
         rafId: null,
+        pendingOpts: null,
+        topBias: 0,
+        normalizeTimer: null,
         width: 0,
         loadingServerHistory: false
       },
@@ -6468,8 +6477,9 @@
 
     const MSG_COLLAPSE_MAX_PX = 300;
     const MSG_COLLAPSE_TRIGGER_PX = 368;
-    const VLIST_OVERSCAN_PX = 640;
-    const VLIST_MIN_OVERSCAN_ITEMS = 4;
+    const VLIST_OVERSCAN_PX = 1200;
+    const VLIST_TRIGGER_PX = 420;
+    const VLIST_MIN_OVERSCAN_ITEMS = 6;
 
     function resetMessageViewState() {
       state.expandedMsgIds.clear();
@@ -6485,7 +6495,13 @@
       state.vlist.thinkingKey = '';
       state.vlist.startIdx = -1;
       state.vlist.endIdx = -1;
+      state.vlist.topBias = 0;
+      state.vlist.pendingOpts = null;
       state.vlist.loadingServerHistory = false;
+      if (state.vlist.normalizeTimer) {
+        clearTimeout(state.vlist.normalizeTimer);
+        state.vlist.normalizeTimer = null;
+      }
       if (state.vlist.rafId) {
         cancelAnimationFrame(state.vlist.rafId);
         state.vlist.rafId = null;
@@ -6673,6 +6689,8 @@
       const container = $('messages');
       if (!container) return;
       const msg = state.messages[idx];
+      clearTopBiasNormalizeTimer();
+      state.vlist.topBias = 0;
       const topSpacer = container.querySelector('#vlistTopSpacer');
       const listOriginY = topSpacer ? topSpacer.offsetTop : 0;
       const offsets = computePrefixOffsets(state.messages);
@@ -6681,6 +6699,8 @@
       syncVirtualWindow({ force: true });
 
       requestAnimationFrame(() => {
+        clearTopBiasNormalizeTimer();
+        state.vlist.topBias = 0;
         const nextOffsets = computePrefixOffsets(state.messages);
         const curOrigin = container.querySelector('#vlistTopSpacer')?.offsetTop || 0;
         container.scrollTop = Math.max(0, curOrigin + nextOffsets[idx] - Math.floor(container.clientHeight * 0.28));
@@ -7021,6 +7041,48 @@
       return el;
     }
 
+    function clearTopBiasNormalizeTimer() {
+      if (state.vlist.normalizeTimer) {
+        clearTimeout(state.vlist.normalizeTimer);
+        state.vlist.normalizeTimer = null;
+      }
+    }
+
+    function normalizeTopBias() {
+      state.vlist.normalizeTimer = null;
+      const bias = state.vlist.topBias;
+      if (Math.abs(bias) < 0.5) {
+        state.vlist.topBias = 0;
+        return;
+      }
+      const container = $('messages');
+      if (!container || state.messages.length === 0 || state.vlist.startIdx < 0) {
+        state.vlist.topBias = 0;
+        return;
+      }
+      const topSpacer = container.querySelector('#vlistTopSpacer');
+      if (!topSpacer) {
+        state.vlist.topBias = 0;
+        return;
+      }
+      const offsets = computePrefixOffsets(state.messages);
+      const exactTopH = offsets[state.vlist.startIdx] || 0;
+      const currentTopH = parseFloat(topSpacer.style.height) || 0;
+      const delta = exactTopH - currentTopH;
+      state.vlist.topBias = 0;
+      topSpacer.style.height = `${exactTopH}px`;
+      if (Math.abs(delta) >= 0.5) {
+        container.scrollTop = Math.max(0, container.scrollTop + delta);
+      }
+      updateScrollBottomBtn();
+    }
+
+    function scheduleTopBiasNormalize() {
+      clearTopBiasNormalizeTimer();
+      if (Math.abs(state.vlist.topBias) < 0.5) return;
+      state.vlist.normalizeTimer = setTimeout(normalizeTopBias, 180);
+    }
+
     function syncVirtualWindow({ pinToBottom = false, force = false, animateNewId = null } = {}) {
       const container = $('messages');
       if (!container) return;
@@ -7040,6 +7102,8 @@
         </div>`;
         state.vlist.startIdx = -1;
         state.vlist.endIdx = -1;
+        state.vlist.topBias = 0;
+        clearTopBiasNormalizeTimer();
         updateScrollBottomBtn();
         return;
       }
@@ -7048,14 +7112,41 @@
       if (force) updateServerHistoryBanner(topWrap);
 
       const effectivePin = pinToBottom;
+      if (effectivePin) {
+        clearTopBiasNormalizeTimer();
+        state.vlist.topBias = 0;
+      }
+
       const offsets = computePrefixOffsets(messages);
       const totalHeight = offsets[messages.length];
       const listOriginY = topSpacer.offsetTop;
       const clientH = container.clientHeight || 600;
+
+      // If scrolling up to message 0 with a positive topBias, collapse the top spacer before it enters view
+      if (!effectivePin && state.vlist.startIdx === 0 && state.vlist.topBias > 0.5 && container.scrollTop <= listOriginY + state.vlist.topBias + 4) {
+        const bias = state.vlist.topBias;
+        clearTopBiasNormalizeTimer();
+        state.vlist.topBias = 0;
+        topSpacer.style.height = '0px';
+        container.scrollTop = Math.max(0, container.scrollTop - bias);
+      }
+
       const viewTop = effectivePin
         ? Math.max(0, totalHeight - clientH)
-        : Math.max(0, container.scrollTop - listOriginY);
+        : Math.max(0, container.scrollTop - listOriginY - state.vlist.topBias);
       const viewBottom = viewTop + clientH;
+
+      // Hysteresis fast path: skip all DOM/layout work while remaining mounted overscan exceeds trigger margin
+      if (!force && !effectivePin && state.vlist.startIdx >= 0 && state.vlist.endIdx > state.vlist.startIdx && state.vlist.endIdx <= messages.length) {
+        const curStart = state.vlist.startIdx;
+        const curEnd = state.vlist.endIdx;
+        const coveredTop = curStart === 0 || offsets[curStart] <= Math.max(0, viewTop - VLIST_TRIGGER_PX);
+        const coveredBottom = curEnd >= messages.length || offsets[curEnd] >= Math.min(totalHeight, viewBottom + VLIST_TRIGGER_PX);
+        if (coveredTop && coveredBottom) {
+          updateScrollBottomBtn();
+          return;
+        }
+      }
 
       let startIdx = findIndexAtOffset(offsets, Math.max(0, viewTop - VLIST_OVERSCAN_PX));
       let endIdx = findIndexAtOffset(offsets, viewBottom + VLIST_OVERSCAN_PX) + 1;
@@ -7072,14 +7163,16 @@
         return;
       }
 
-      // Capture visible DOM anchor before mutating items/spacers so viewport stays pixel-locked
+      // Capture a truly visible DOM anchor inside the viewport before mutating items/spacers
       let anchorEl = null;
       let anchorTopBefore = 0;
       if (!effectivePin && itemsEl.children.length > 0) {
-        const cTop = container.getBoundingClientRect().top;
+        const cRect = container.getBoundingClientRect();
+        const cTop = cRect.top;
+        const cBottom = cRect.bottom;
         for (const child of itemsEl.children) {
           const rect = child.getBoundingClientRect();
-          if (rect.bottom > cTop + 4) {
+          if (rect.bottom > cTop + 4 && rect.top < cBottom - 4) {
             anchorEl = child;
             anchorTopBefore = rect.top;
             break;
@@ -7123,34 +7216,41 @@
         state.vlist.endIdx = endIdx;
       }
 
-      topSpacer.style.height = `${offsets[startIdx]}px`;
+      const provisionalTopH = effectivePin
+        ? offsets[startIdx]
+        : Math.max(0, offsets[startIdx] + state.vlist.topBias);
+      topSpacer.style.height = `${provisionalTopH}px`;
       bottomSpacer.style.height = `${Math.max(0, totalHeight - offsets[endIdx])}px`;
 
-      // Measure mounted rows (subpixel-accurate for Windows 125%/150% DPI) and finalize collapse detection
+      // Batched FastDOM measurement: Phase 1 (reads) -> Phase 2 (writes) -> Phase 3 (reads)
+      const collapseUpdates = [];
+      for (const node of itemsEl.children) {
+        const idx = Number(node.dataset.vidx);
+        const msg = messages[idx];
+        if (!msg || msg.senderType === 'system' || !msg.content || state.collapsibleMsgMap.has(msg.id)) continue;
+        const bodyEl = node.querySelector('.msg-body');
+        if (!bodyEl) continue;
+        const fullH = bodyEl.scrollHeight;
+        const needsCollapse = fullH > MSG_COLLAPSE_TRIGGER_PX;
+        const wasCollapsed = node.querySelector('.msg-body-wrap')?.classList.contains('is-collapsed') || false;
+        state.collapsibleMsgMap.set(msg.id, needsCollapse);
+        if (needsCollapse !== (!state.expandedMsgIds.has(msg.id) && wasCollapsed) || needsCollapse !== wasCollapsed) {
+          collapseUpdates.push([node, msg]);
+        }
+      }
+      for (const [node, msg] of collapseUpdates) {
+        applyCollapseStateToItem(node, msg);
+      }
+
       let heightsChanged = false;
       for (const node of itemsEl.children) {
         const idx = Number(node.dataset.vidx);
         const msg = messages[idx];
         if (!msg) continue;
-
-        if (msg.senderType !== 'system' && msg.content && !state.collapsibleMsgMap.has(msg.id)) {
-          const bodyEl = node.querySelector('.msg-body');
-          if (bodyEl) {
-            const fullH = bodyEl.scrollHeight;
-            const needsCollapse = fullH > MSG_COLLAPSE_TRIGGER_PX;
-            const wasCollapsed = node.querySelector('.msg-body-wrap')?.classList.contains('is-collapsed') || false;
-            state.collapsibleMsgMap.set(msg.id, needsCollapse);
-            if (needsCollapse !== (!state.expandedMsgIds.has(msg.id) && wasCollapsed) || needsCollapse !== wasCollapsed) {
-              applyCollapseStateToItem(node, msg);
-            }
-          }
-        }
-
-        const rawH = node.getBoundingClientRect().height;
-        const actualH = Math.round(rawH * 10) / 10;
+        const actualH = node.getBoundingClientRect().height;
         if (actualH > 0) {
           const prevH = offsets[idx + 1] - offsets[idx];
-          if (Math.abs(actualH - prevH) >= 0.5) {
+          if (Math.abs(actualH - prevH) >= 0.25) {
             state.vlist.heights.set(msg.id, actualH);
             heightsChanged = true;
           } else if (!state.vlist.heights.has(msg.id)) {
@@ -7158,35 +7258,67 @@
           }
         }
       }
+      const anchorTopNow = (!effectivePin && anchorEl && anchorEl.isConnected)
+        ? anchorEl.getBoundingClientRect().top
+        : 0;
 
-      if (heightsChanged) {
-        const nextOffsets = computePrefixOffsets(messages);
-        const nextTotal = nextOffsets[messages.length];
-        topSpacer.style.height = `${nextOffsets[startIdx]}px`;
-        bottomSpacer.style.height = `${Math.max(0, nextTotal - nextOffsets[endIdx])}px`;
-      }
+      const nextOffsets = heightsChanged ? computePrefixOffsets(messages) : offsets;
+      const nextTotal = nextOffsets[messages.length];
+      bottomSpacer.style.height = `${Math.max(0, nextTotal - nextOffsets[endIdx])}px`;
 
       if (force) {
         renderThinkingIndicator({ allowAutoScroll: false });
       }
 
       if (effectivePin) {
+        state.vlist.topBias = 0;
+        topSpacer.style.height = `${nextOffsets[startIdx]}px`;
         container.scrollTop = container.scrollHeight;
       } else if (anchorEl && anchorEl.isConnected) {
-        const drift = anchorEl.getBoundingClientRect().top - anchorTopBefore;
-        if (Math.abs(drift) >= 0.5) {
-          container.scrollTop += drift;
+        const drift = anchorTopNow - anchorTopBefore;
+        if (Math.abs(drift) >= 0.25) {
+          const desiredTopH = provisionalTopH - drift;
+          if (desiredTopH < 0) {
+            topSpacer.style.height = '0px';
+            state.vlist.topBias = -nextOffsets[startIdx];
+            container.scrollTop += -desiredTopH;
+          } else if (startIdx === 0 && container.scrollTop <= listOriginY + desiredTopH + 4) {
+            topSpacer.style.height = '0px';
+            state.vlist.topBias = 0;
+            container.scrollTop = Math.max(0, container.scrollTop - desiredTopH);
+          } else {
+            // Absorb height drift into topSpacer so active wheel scrolling never mutates scrollTop
+            topSpacer.style.height = `${desiredTopH}px`;
+            state.vlist.topBias = desiredTopH - nextOffsets[startIdx];
+            scheduleTopBiasNormalize();
+          }
+        } else {
+          state.vlist.topBias = provisionalTopH - nextOffsets[startIdx];
+          if (Math.abs(state.vlist.topBias) >= 0.5) scheduleTopBiasNormalize();
         }
+      } else {
+        const finalTopH = startIdx === 0 ? 0 : Math.max(0, nextOffsets[startIdx] + state.vlist.topBias);
+        topSpacer.style.height = `${finalTopH}px`;
+        state.vlist.topBias = finalTopH - nextOffsets[startIdx];
+        if (Math.abs(state.vlist.topBias) >= 0.5) scheduleTopBiasNormalize();
       }
 
       updateScrollBottomBtn();
     }
 
     function scheduleVirtualRender(opts = {}) {
+      const prev = state.vlist.pendingOpts;
+      state.vlist.pendingOpts = {
+        pinToBottom: Boolean(prev?.pinToBottom || opts.pinToBottom),
+        force: Boolean(prev?.force || opts.force),
+        animateNewId: opts.animateNewId ?? prev?.animateNewId ?? null
+      };
       if (state.vlist.rafId) return;
       state.vlist.rafId = requestAnimationFrame(() => {
         state.vlist.rafId = null;
-        syncVirtualWindow(opts);
+        const nextOpts = state.vlist.pendingOpts || {};
+        state.vlist.pendingOpts = null;
+        syncVirtualWindow(nextOpts);
       });
     }
 
@@ -7222,6 +7354,8 @@
 
       // When collapsing a tall message whose header was scrolled out of view, bring it cleanly into view
       if (wasExpanded && wasTopAboveViewport) {
+        clearTopBiasNormalizeTimer();
+        state.vlist.topBias = 0;
         const topSpacer = container.querySelector('#vlistTopSpacer');
         const listOriginY = topSpacer ? topSpacer.offsetTop : 0;
         const nextOffsets = computePrefixOffsets(state.messages);
@@ -7246,6 +7380,9 @@
             const container = $('messages');
             let addedEst = 0;
             for (const m of older) addedEst += estimateMessageHeight(m);
+            const oldBias = state.vlist.topBias;
+            clearTopBiasNormalizeTimer();
+            state.vlist.topBias = 0;
             state.messages = [...older, ...state.messages].sort((a, b) => (a.seq || 0) - (b.seq || 0));
             state.vlist.startIdx = -1;
             state.vlist.endIdx = -1;
@@ -7254,7 +7391,7 @@
               state.currentRoom = { ...data.room, passcode: keptPasscode };
             }
             state.vlist.loadingServerHistory = false;
-            container.scrollTop += addedEst;
+            container.scrollTop = Math.max(0, container.scrollTop - oldBias + addedEst);
             syncVirtualWindow({ force: true });
             return;
           }
@@ -7381,8 +7518,20 @@
     }
 
     $('messages').addEventListener('scroll', () => {
-      updateScrollBottomBtn();
-      if (state.messages.length > 0) scheduleVirtualRender();
+      if (state.messages.length > 0) {
+        scheduleVirtualRender();
+        scheduleTopBiasNormalize();
+      } else {
+        updateScrollBottomBtn();
+      }
+    }, { passive: true });
+
+    $('messages').addEventListener('wheel', () => {
+      if (Math.abs(state.vlist.topBias) >= 0.5) scheduleTopBiasNormalize();
+    }, { passive: true });
+
+    $('messages').addEventListener('touchmove', () => {
+      if (Math.abs(state.vlist.topBias) >= 0.5) scheduleTopBiasNormalize();
     }, { passive: true });
 
     // Re-measure heights cleanly when attachments/images finish loading
@@ -7396,7 +7545,7 @@
       const container = $('messages');
       const nearBottom = container.scrollHeight - container.scrollTop - container.clientHeight < 140;
       state.vlist.heights.delete(msgId);
-      scheduleVirtualRender({ pinToBottom: nearBottom, force: false });
+      scheduleVirtualRender({ pinToBottom: nearBottom, force: true });
     }, true);
 
     // Recalculate dynamic heights on viewport width changes while preserving reading position
@@ -7417,9 +7566,12 @@
           const topSpacer = container.querySelector('#vlistTopSpacer');
           const listOriginY = topSpacer ? topSpacer.offsetTop : 0;
           const prevOffsets = computePrefixOffsets(state.messages);
-          const anchorIdx = findIndexAtOffset(prevOffsets, Math.max(0, container.scrollTop - listOriginY));
-          const anchorDelta = (container.scrollTop - listOriginY) - prevOffsets[anchorIdx];
+          const anchorOffset = Math.max(0, container.scrollTop - listOriginY - state.vlist.topBias);
+          const anchorIdx = findIndexAtOffset(prevOffsets, anchorOffset);
+          const anchorDelta = anchorOffset - prevOffsets[anchorIdx];
 
+          clearTopBiasNormalizeTimer();
+          state.vlist.topBias = 0;
           state.vlist.width = nextW;
           state.vlist.heights.clear();
           state.collapsibleMsgMap.clear();
